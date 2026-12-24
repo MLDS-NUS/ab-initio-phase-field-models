@@ -499,6 +499,40 @@ local net's linear skip `g_net.w2.weight` frozen, so its one group has 15 tensor
 A fresh run is built
 under the model stream of `--seed`, and does not reproduce a published run's own initialisation.
 
+## The HHe `ptc` model
+
+The H/He system declares a second model beside the published one, the variant `ptc`
+([system.md](system.md#variant)). It is a model with the published architecture and training
+settings, trained from scratch with the paired estimator
+([The paired estimator](#the-paired-estimator)) and with the temperature gate on the
+equation-of-state rows that feed `L_P` ([Anchor tables](#anchor-tables)). The other settings are the
+published ones: sources and source weights, window (`w = 25`, five nodes, stride 10), anchor rules,
+loss weights, optimiser, schedule and `penalty_seed` 2. The data are not all the same: on the same
+rows, the structure-factor (`S`) targets of the anchor tables it read differ from those the
+published model was fitted to by up to about 8 %, the bulk `S_cc(0)` targets by up to about 3 % and
+the mobility targets by up to about 1 %. The variant replaces `defaults["estimator"]` and three
+values of the training block:
+
+| key | published | `ptc` |
+|---|---|---|
+| `defaults["estimator"]` | `weak` | `pair` |
+| `lambda_dyn` | `1.0` | `1.015` |
+| `pair_c` | absent | `200 / 101` |
+| `tables["pressure_T_gate"]` | absent | `True` |
+
+With `lambda_dyn = 1.015` the paired term's root-mean-square gradient norm at initialisation equals
+the weak-form term's at weight one. `pair_c = 200 / 101 = 1.9802` is the continuum rule at `w = 25`
+with five nodes, the value the model was trained with; the stencil's own value is 1.9778.
+
+`--variant ptc` selects it in `aipf train`, `aipf diagnose` and `aipf rollout`
+([cli.md](cli.md#--variant)); `--ckpt published` and `--init-from-published` then read its tracked
+checkpoint, `data/hhe/ckpt/published/ptc/final.ckpt`, the weights of training seed 2 after its 30
+epochs:
+
+    aipf diagnose --system hhe --variant ptc --ckpt published --stage kappa
+
+The bundled sample holds one weak window per run and does not train this variant.
+
 ## Two dimensions
 
 A two-dimensional model (a factory model declared on a two-axis `grid`, [functional.md](functional.md#two-dimensions))

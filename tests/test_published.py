@@ -5,8 +5,8 @@ Every check here reads what a checkout carries, the tracked checkpoints under
 reads the Fe-B equation-of-state tables tracked under ``experiments/feb/eos/``. A checkout without the tracked checkpoints skips every check here,
 naming the checkpoint (``declared_roots.published_or_skip``):
 
-* each published checkpoint (H/He, Fe-B, Lennard-Jones and its two baselines) carries its declared
-  digest and loads strictly into the model its system declares;
+* each published checkpoint (H/He and its ``ptc`` variant, Fe-B, Lennard-Jones and its two
+  baselines) carries its declared digest and loads strictly into the model its system declares;
 * ``aipf diagnose --system feb --ckpt published --stage stability_map`` reproduces the published
   ``lambda_min`` exactly and ``Gamma`` to 1e-13, on one row of Fig. 4's map;
 * the Lennard-Jones model's critical temperature is the published 1.4341588 to 1e-6, and the two
@@ -34,7 +34,8 @@ import declared_roots
 FIGDATA = repo_root() / "figures"
 
 #: (system, variant) of every published checkpoint.
-PUBLISHED = [("hhe", None), ("feb", None), ("lj", None), ("lj", "fh"), ("lj", "landau")]
+PUBLISHED = [("hhe", None), ("feb", None), ("lj", None), ("lj", "fh"), ("lj", "landau"),
+             ("hhe", "ptc")]
 
 #: The published Lennard-Jones critical temperature (Fig. 3, ``Tc_exact``).
 LJ_TC = 1.4341588
