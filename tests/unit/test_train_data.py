@@ -460,8 +460,8 @@ def test_window_settings_refuses_an_unregistered_estimator():
         _window(estimator="finite_difference")
 
 
-def test_estimator_registry_names_the_three_measured_forms():
-    assert ESTIMATORS == ("weak", "weak_mid", "savgol")
+def test_estimator_registry_names_the_four_measured_forms():
+    assert ESTIMATORS == ("weak", "weak_mid", "savgol", "pair")
 
 
 def test_window_settings_needs_savgol_knobs_for_the_savgol_estimator():

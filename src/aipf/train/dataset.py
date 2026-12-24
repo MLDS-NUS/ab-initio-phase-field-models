@@ -3,7 +3,8 @@
 Reads what :mod:`aipf.pipeline.extract_modes` wrote, cuts time windows, forms each window's measured
 drift target, and scatters it on the rfft half spectrum in density convention ``rho_hat = rho_k / V``.
 A sample's keys (``rho_hat_states``, ``lam``, ``target_hat``, ``boxes``, ``T``, ``sample_weight``,
-``run_index``) collate directly into the ``"drift"`` group of ``LitModule.compute_losses``."""
+``run_index``, and under ``"pair"`` ``correction_hat`` and ``pair_c``) collate directly into the
+``"drift"`` group of ``LitModule.compute_losses``."""
 from __future__ import annotations
 
 import dataclasses
@@ -22,8 +23,9 @@ from torch.utils.data import Dataset
 
 #: How a window's measured time derivative is formed: ``"weak"`` (difference of adjacent window
 #: means, see :func:`weak_target`), ``"weak_mid"`` (the same target, the model states at the
-#: frame midpoints ``0.5 (rho[c+m] + rho[c+m-1])``) or ``"savgol"`` (Savitzky-Golay taps).
-ESTIMATORS = ("weak", "weak_mid", "savgol")
+#: frame midpoints ``0.5 (rho[c+m] + rho[c+m-1])``), ``"savgol"`` (Savitzky-Golay taps) or
+#: ``"pair"`` (the weak target with the paired correction, see :func:`pair_coefficient`).
+ESTIMATORS = ("weak", "weak_mid", "savgol", "pair")
 
 #: The estimators that read the weak-form window ``[c-w+1, c+w]`` and its triangular weights.
 _WEAK_FORMS = ("weak", "weak_mid")
@@ -536,6 +538,49 @@ def triangular_weights(half_width: int, n_states: int):
     return offsets, weights / weights.sum()
 
 
+def pair_nodes(half_width: int, n_nodes: int) -> np.ndarray:
+    """In-block frame offsets of ``n_nodes`` evenly spaced nodes, the block midpoint rule:
+    ``(2 i + 1) w // (2 n)``; ``w = 25, n = 5`` gives ``2, 7, 12, 17, 22``."""
+    w, n = int(half_width), int(n_nodes)
+    if not 1 <= n <= w:
+        raise ValueError(
+            f"the paired estimator needs 1 <= n_states <= half_width, got "
+            f"n_states={n}, half_width={w}")
+    return np.array([(2 * i + 1) * w // (2 * n) for i in range(n)])
+
+
+def pair_coefficient(nodes, half_width: int, weights=None) -> float:
+    """The coefficient ``c`` of the paired correction for one block stencil.
+
+    ``c`` makes the least-squares fit of a linear drift ``theta x`` to a stationary Ornstein-Uhlenbeck
+    mode return its rate, ``theta = R``, in the limit ``R w dt -> 0``: on ``4 w`` frames with the
+    centre at ``2 w - 1`` and ``L_ij = |i - j|``, ``c = (2 - (M_a + M_b) L Y) / ((M_a - M_b) L V)``,
+    ``Y`` and ``V`` the target and the correction as frame functionals at ``dt = 1``, ``M_a``, ``M_b``
+    the two blocks' node averages. It depends on the stencil alone (``w``, nodes, weights)."""
+    w = int(half_width)
+    nodes = np.asarray(nodes, dtype=int)
+    nu = (np.full(len(nodes), 1.0 / len(nodes)) if weights is None
+          else np.asarray(weights, dtype=np.float64))
+    if nu.shape != nodes.shape or not np.isclose(nu.sum(), 1.0):
+        raise ValueError("the node weights are one per node and sum to one")
+    if nodes.min() < 0 or nodes.max() >= w:
+        raise ValueError(f"nodes {nodes.tolist()} are not offsets inside a block of {w} frames")
+    n_frames = 4 * w
+    frames = np.arange(n_frames)
+    lag = np.abs(np.subtract.outer(frames, frames)).astype(np.float64)
+    eye = np.eye(n_frames)
+    centre = 2 * w - 1
+
+    def target(t):
+        return (eye[t + 1:t + w + 1].mean(0) - eye[t - w + 1:t + 1].mean(0)) / w
+
+    y = target(centre)
+    v = y - 0.5 * (target(centre - w) + target(centre + w))
+    m_a = nu @ eye[centre - w + 1 + nodes]
+    m_b = nu @ eye[centre + 1 + nodes]
+    return float((2.0 - (m_a + m_b) @ lag @ y) / ((m_a - m_b) @ lag @ v))
+
+
 def savgol_taps(window: int, poly: int, frame_interval: float):
     """Savitzky-Golay value and derivative taps ``(c0, c1)`` for a chronological window (``use="dot"``)."""
     c0 = savgol_coeffs(window, poly, deriv=0, use="dot")
@@ -547,16 +592,20 @@ def savgol_taps(window: int, poly: int, frame_interval: float):
 @dataclass(frozen=True)
 class WindowSettings:
     """How a run's timeline is cut into windows, and onto what ``grid`` ``(Gx, Gy, Gz)`` (or ``(Gx, Gy)``
-    for runs projected to two dimensions); every field is required except ``band_k_max``, which is
-    optional and defaults to ``None``.
+    for runs projected to two dimensions); every field is required except ``band_k_max`` and
+    ``pair_c``, which are optional and default to ``None``.
 
-    * ``estimator``: one of :data:`ESTIMATORS`.
+    * ``estimator``: one of :data:`ESTIMATORS`; ``"pair"`` reads the four blocks of ``w`` frames
+      ``[c-2w+1, c+2w]`` around each centre.
     * ``half_width``, ``n_states``, ``stride``: the window's half width, its states and the frames
-      between two centres, each at least 1.
+      between two centres, each at least 1; under ``"pair"`` ``n_states`` is the nodes per block, at
+      most ``half_width``.
     * ``grid``: the real-space grid the modes are scattered onto.
     * ``savgol_window`` (odd) and ``savgol_poly``: only for ``"savgol"``, ``None`` otherwise.
     * ``band_k_max`` (optional): the radius of the mode band scattered onto the grid, a positive
-      number (see :func:`band_keep`); ``None`` scatters every stored mode."""
+      number (see :func:`band_keep`); ``None`` scatters every stored mode.
+    * ``pair_c`` (optional, ``"pair"`` only): the coefficient of the paired correction; ``None`` takes
+      the stencil's own (:func:`pair_coefficient`)."""
 
     estimator: str
     half_width: int
@@ -566,6 +615,7 @@ class WindowSettings:
     savgol_window: Optional[int]
     savgol_poly: Optional[int]
     band_k_max: Optional[float] = None
+    pair_c: Optional[float] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "grid", tuple(int(g) for g in self.grid))
@@ -604,6 +654,18 @@ class WindowSettings:
                         f"estimator={self.estimator!r} has no use for "
                         f"{name}={getattr(self, name)!r}: accepting it would "
                         f"record a tap shape that never ran")
+        if self.estimator == "pair":
+            # a block of w frames holds at most w nodes
+            pair_nodes(self.half_width, self.n_states)
+            if self.pair_c is not None and not np.isfinite(float(self.pair_c)):
+                raise ValueError(
+                    f"pair_c={self.pair_c!r} is not a finite coefficient; None takes the "
+                    f"stencil's own")
+        elif self.pair_c is not None:
+            raise ValueError(
+                f"estimator={self.estimator!r} has no use for pair_c={self.pair_c!r}, the "
+                f"paired estimator's coefficient: accepting it would record a value that "
+                f"never ran")
 
     @property
     def half_taps(self) -> int:
@@ -611,7 +673,12 @@ class WindowSettings:
         return int(self.savgol_window) // 2
 
     def centres(self, n_frames: int) -> range:
-        """Window centres a run of ``n_frames`` supports: weak reads ``[c-w+1, c+w]``, taps ``[c-h, c+h]``."""
+        """Window centres a run of ``n_frames`` supports: weak reads ``[c-w+1, c+w]``, taps ``[c-h, c+h]``;
+        pair keeps the weak centres ``w-1, w-1+stride, ...`` whose ``[c-2w+1, c+2w]`` lies in the run."""
+        if self.estimator == "pair":
+            w, s = self.half_width, self.stride
+            first = w - 1 + s * (-(-w // s))   # the first weak-lattice centre with c - 2w + 1 >= 0
+            return range(first, n_frames - 2 * w, s)
         if self.estimator in _WEAK_FORMS:
             lo, hi = self.half_width - 1, n_frames - self.half_width
         else:
@@ -620,6 +687,8 @@ class WindowSettings:
 
     def window_bounds(self, centre: int) -> Tuple[int, int]:
         """``[start, stop)`` of the frames the estimator reads."""
+        if self.estimator == "pair":
+            return centre - 2 * self.half_width + 1, centre + 2 * self.half_width + 1
         if self.estimator in _WEAK_FORMS:
             return centre - self.half_width + 1, centre + self.half_width + 1
         return centre - self.half_taps, centre + self.half_taps + 1
@@ -665,9 +734,17 @@ class ModeWindowDataset(Dataset):
                     f"run_weights has shape {tuple(weights.shape)} against "
                     f"{len(runs)} runs")
             self.run_weights = weights
+        #: The coefficient of the paired correction every ``"pair"`` item carries; ``None`` otherwise.
+        self.pair_c: Optional[float] = None
         if settings.estimator in _WEAK_FORMS:
             self.offsets, self.lam = triangular_weights(settings.half_width,
                                                         settings.n_states)
+        elif settings.estimator == "pair":
+            # in-block node offsets, the same in both blocks, uniform weights
+            self.offsets = pair_nodes(settings.half_width, settings.n_states)
+            self.lam = np.full(len(self.offsets), 1.0 / len(self.offsets))
+            self.pair_c = (pair_coefficient(self.offsets, settings.half_width)
+                           if settings.pair_c is None else float(settings.pair_c))
         else:
             self.offsets, self.lam = np.array([0]), np.array([1.0])
         self._taps: Dict[float, Tuple[np.ndarray, np.ndarray]] = {}
@@ -698,11 +775,16 @@ class ModeWindowDataset(Dataset):
         run = self.runs[run_index]
         settings = self.settings
         start, stop = settings.window_bounds(centre)
-        box = run.box_mean(start, stop)
+        if settings.estimator == "pair":
+            # every block is read in the cell of the inner window [c-w+1, c+w], the weak target's
+            box = run.box_mean(centre - settings.half_width + 1, centre + settings.half_width + 1)
+        else:
+            box = run.box_mean(start, stop)
         volume = float(box.prod())
         if run.depth is not None:
             # a projected run: the cell's area times the depth along the axis it was averaged over
             volume = volume * float(run.depth)
+        correction = None
         if settings.estimator == "weak":
             target = weak_target(run.amplitudes, centre, settings.half_width,
                                  run.frame_interval)
@@ -713,6 +795,14 @@ class ModeWindowDataset(Dataset):
                                  run.frame_interval)
             states = 0.5 * (run.amplitudes[centre + self.offsets]
                             + run.amplitudes[centre + self.offsets - 1])
+        elif settings.estimator == "pair":
+            w, dt = settings.half_width, run.frame_interval
+            target = weak_target(run.amplitudes, centre, w, dt)
+            correction = target - 0.5 * (weak_target(run.amplitudes, centre - w, w, dt)
+                                         + weak_target(run.amplitudes, centre + w, w, dt))
+            # block a's nodes (frames c-w+1+r_i), then block b's (frames c+1+r_i)
+            states = run.amplitudes[np.concatenate([centre - w + 1 + self.offsets,
+                                                    centre + 1 + self.offsets])]
         else:
             c0, c1 = self.taps(run.frame_interval)
             window = run.amplitudes[start:stop]
@@ -722,7 +812,9 @@ class ModeWindowDataset(Dataset):
         keep = self.keep[run_index]
         if keep is not None:
             target, states, labels = target[..., keep], states[..., keep], labels[keep]
-        return {
+            if correction is not None:
+                correction = correction[..., keep]
+        item = {
             "target_hat": torch.from_numpy(
                 scatter_modes(target, labels, volume, settings.grid)),
             "rho_hat_states": torch.from_numpy(
@@ -733,3 +825,8 @@ class ModeWindowDataset(Dataset):
             "sample_weight": torch.tensor(self.run_weights[run_index]),
             "run_index": torch.tensor(run_index, dtype=torch.long),
         }
+        if correction is not None:
+            item["correction_hat"] = torch.from_numpy(
+                scatter_modes(correction, labels, volume, settings.grid))
+            item["pair_c"] = torch.tensor(self.pair_c, dtype=torch.float32)
+        return item

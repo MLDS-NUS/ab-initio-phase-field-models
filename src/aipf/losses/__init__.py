@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from aipf.losses.convexity import (gamma_closed_form, gamma_on_path, l_conv,
                                    l_conv_eigmin, l_gamma)
-from aipf.losses.dyn import l_dyn
+from aipf.losses.dyn import dyn_per_sample, l_dyn, l_dyn_pair
 from aipf.losses.extras import eigmin_sym2, l_w, number_conserving_basis
 from aipf.losses.gating import gate_rows
 from aipf.losses.mobility import l_m
@@ -37,7 +37,9 @@ __all__ = [
     "l_bulk",
     "l_conv",
     "l_conv_eigmin",
+    "dyn_per_sample",
     "l_dyn",
+    "l_dyn_pair",
     "l_gamma",
     "l_m",
     "l_p_absolute",

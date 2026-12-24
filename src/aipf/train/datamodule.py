@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Optional, Sequence, Tuple
 
+import itertools
 import logging
 
 import numpy as np
@@ -300,6 +301,20 @@ class SourceState:
         self.val_dataset = val_dataset
 
 
+def _no_window_message(spec: SourceSpec, window: WindowSettings,
+                       runs: Sequence[ModeRun]) -> str:
+    """Why a source's train runs hold no window: the frames one window reads, the shortest run that
+    holds one, and the longest run there is."""
+    start, stop = window.window_bounds(window.centres(0).start)
+    shortest = next(n for n in itertools.count(1) if len(window.centres(n)))
+    return (
+        f"source {spec.name!r}: no train run matching {spec.pattern!r} under {spec.root} is long "
+        f"enough for one window. estimator={window.estimator!r} (half_width="
+        f"{window.half_width}, stride={window.stride}) reads {stop - start} frames per window, "
+        f"and a run holds its first window from {shortest} frames on; the longest of the "
+        f"{len(runs)} train run(s) has {max(run.n_frames for run in runs)} frames")
+
+
 class ModeDataModule:
     """Several :class:`SourceSpec` sources (distinct names), split, weighted, and served as batches.
 
@@ -384,7 +399,10 @@ class ModeDataModule:
                 grid=spec.grid,
                 savgol_window=self.window.savgol_window,
                 savgol_poly=self.window.savgol_poly,
-                band_k_max=self.window.band_k_max)
+                band_k_max=self.window.band_k_max,
+                pair_c=self.window.pair_c)
+            if not any(len(window.centres(run.n_frames)) for run in train_runs):
+                raise RuntimeError(_no_window_message(spec, window, train_runs))
             weights = run_weights(train_runs, self.weighting, window)
             train_dataset = ModeWindowDataset(train_runs, window,
                                               run_weights=weights)
@@ -393,6 +411,11 @@ class ModeDataModule:
             logging.info(
                 "source %s: %d train / %d validation runs, %d train windows",
                 spec.name, len(train_runs), len(val_runs), len(train_dataset))
+            if window.estimator == "pair":
+                logging.info(
+                    "source %s: paired correction coefficient c = %.6g (%s)",
+                    spec.name, train_dataset.pair_c,
+                    "the stencil's own" if window.pair_c is None else "declared")
             built.append(SourceState(spec, window, train_runs, val_runs,
                                      train_dataset, val_dataset))
         self.sources = built

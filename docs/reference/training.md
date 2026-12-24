@@ -124,12 +124,98 @@ A run's frames are cut into windows; each window gives the drift target of its c
 
 | key | admissible | meaning |
 |---|---|---|
-| `defaults["estimator"]` | `weak`, `weak_mid`, `savgol` | the weak-form estimator over `[c - w + 1, c + w]`, its midpoint variant, or Savitzky-Golay taps |
+| `defaults["estimator"]` | `weak`, `weak_mid`, `savgol`, `pair` | the weak-form estimator over `[c - w + 1, c + w]`, its midpoint variant, Savitzky-Golay taps, or the paired weak-form estimator over `[c - 2w + 1, c + 2w]` (below) |
 | `half_width` | int >= 1 | `w`, the half width in frames |
-| `n_states` | int >= 1 | states per window |
+| `n_states` | int >= 1 | states per window; under `pair`, nodes per block, at most `w` |
 | `stride` | int >= 1 | frames between window centres |
 | `savgol_window`, `savgol_poly` | odd int, int; `None` unless `savgol` | the tap shape |
 | `band_k_max` | positive float, optional | keep only the modes with `k <= band_k_max` in at least one box the run visits, before scattering onto the grid. Absent: every stored mode, which must then fit the grid |
+| `pair_c` | finite float, optional; `pair` only | the coefficient `c` of the paired correction. Absent: computed from the stencil (below) |
+
+### The paired estimator
+
+Write `dt` for the frame interval, `w` for the half width, `t` for a window centre (the `c` of the
+table above) and `X[s]` for the stored modes of frame `s`. The weak-form target at `t` is the
+difference of the means of the two blocks of `w` frames on either side of it,
+
+$$
+Y(t) = \frac{\overline{X}_{(t,\,t+w]} - \overline{X}_{(t-w,\,t]}}{w\,dt},
+$$
+
+and the correction compares it with the targets one block earlier and one block later:
+
+$$
+V(t) = Y(t) - \tfrac{1}{2}\big(Y(t-w) + Y(t+w)\big).
+$$
+
+Block a is frames `t - w + 1, ..., t` and block b frames `t + 1, ..., t + w`. Each block is sampled
+at `n = n_states` nodes, the in-block offsets `r_i = floor((2i + 1) w / (2n))`, `i = 0, ..., n - 1`
+(`2, 7, 12, 17, 22` for `w = 25`, `n = 5`), with the uniform weights `nu_i = 1/n`. The model's drift
+`F` is averaged over each block's nodes,
+
+$$
+F_a = \sum_{i=0}^{n-1} \nu_i\, F\big(X[t - w + 1 + r_i]\big), \qquad
+F_b = \sum_{i=0}^{n-1} \nu_i\, F\big(X[t + 1 + r_i]\big),
+$$
+
+and each block is fitted to its own end of the corrected target,
+
+$$
+r_a = Y + c\,V - F_a, \qquad r_b = Y - c\,V - F_b .
+$$
+
+The states and both targets pass through the same `sigma` filter as under `weak`. A sample scores
+the mean of its two residuals,
+
+$$
+\ell = \tfrac{1}{2}\big(q(r_a) + q(r_b)\big),
+$$
+
+where `q` is the per-sample reduction of `L_dyn` ([Losses](#losses)), and `L_dyn` is the weighted
+batch mean of these scores, as under `weak`. A sample holds `2n` states (block a's nodes, then block
+b's), the node weights, `Y`, `V` and `c`. At `w = 1` with one node the target is
+`(X[t+1] - X[t]) / dt`, the states are `X[t]` and `X[t+1]`, and `c = 1`.
+
+The centres are the weak-form centres `w - 1, w - 1 + stride, ...` whose four blocks lie inside the
+run, `t - 2w + 1 >= 0` and `t + 2w <= n_frames - 1`. The first is `w - 1 + stride * ceil(w / stride)`
+(54 for `w = 25`, `stride = 10`), not `2w - 1` unless that lies on the lattice. A sample reads the
+frames `[t - 2w + 1, t + 2w]`; its cell (box) is the mean over the inner window `[t - w + 1, t + w]`,
+as under `weak`, and all four blocks are scattered in it. The run weights are those of `weak`: they
+probe the weak target.
+
+The coefficient `c` is a constant of the sampling stencil (`w`, the nodes and their weights). It does
+not change with time, state or training, and is computed once, when the dataset is built
+(`aipf.train.dataset.pair_coefficient`). It is the value for which a least-squares fit of a linear
+drift `theta x` to a stationary Ornstein-Uhlenbeck mode with relaxation rate `R` returns
+`theta = R`, in the limit `R w dt -> 0`. On a window of `4w` frames `0, ..., 4w - 1` with the
+centre `t = 2w - 1`, write `Y` and `V` at `dt = 1` and the two blocks' node averages
+`M_a = sum_i nu_i e_{t-w+1+r_i}`, `M_b = sum_i nu_i e_{t+1+r_i}` as vectors over the frames
+(`e_s` the unit vector of frame `s`), and `L_jk = |j - k|`. Then
+
+$$
+c = \frac{2 - (M_a + M_b)^\top L\, Y}{(M_a - M_b)^\top L\, V}.
+$$
+
+The limit ignores a weak dependence on the decay rate: for `w = 25` with five nodes (the HHe window
+shape), `c` is 1.9763 at `R w dt = -0.0025` against 1.9778 in the limit, about 0.1 %. The continuum
+rule
+
+$$
+c \approx \frac{1 + 2\bar\rho}{\tfrac{1}{2} + 3\,(\bar\rho - m_2)}, \qquad
+\rho_i = \frac{r_i + 1/2}{w}, \quad \bar\rho = \sum_i \nu_i\, \rho_i, \quad
+m_2 = \sum_i \nu_i\, \rho_i^2,
+$$
+
+is a large-`w` approximation and is wrong at small `w`: at `w = 1` it gives 1.6, where the exact
+value is 1. A `pair_c` in the training block overrides the computed value.
+
+| `w` | nodes `r_i` | `c` |
+|---|---|---|
+| 25 | 2, 7, 12, 17, 22 | 1.977848 |
+| 25 | 12 | 1.598465 |
+| 25 | all 25 frames | 1.996805 |
+| 2 | 0, 1 | 1.6 |
+| 1 | 0 | 1 |
 
 ## Split, loader, weighting
 
@@ -184,7 +270,7 @@ does not read them, except the kernel hinge's shape keys and `L_conv`'s source k
 
 | term | what |
 |---|---|
-| `L_dyn` | the weak-form drift residual, `sum(band (alpha r^2 + (1 - alpha) r^2 / (k^2 + eps))) / n_band`, a batch mean over the band `0 < k <= k_max` |
+| `L_dyn` | the weak-form drift residual, `sum(band (alpha r^2 + (1 - alpha) r^2 / (k^2 + eps))) / n_band`, a batch mean over the band `0 < k <= k_max`; under the `pair` estimator, each sample's value is the mean of the values of its two block residuals ([The paired estimator](#the-paired-estimator)) |
 | `L_M` | the mobility anchor, `norm(M_pred - M_target)^2 / norm(M_target)^2` per row (Frobenius norms; over the row's active block, beyond two channels) |
 | `L_S` | the structure-factor shells `0 < k <= k_fit_stat`: the model's `H(k)` against `kB T S(k)^-1` (on the row's active block `S_PP(k)`, beyond two channels) |
 | `L_bulk` | `k = 0`: `S_cc(0) = kB T z^T H(0)^-1 z / rho_tot` against the measured value; beyond two channels the `m x m` block `kB T Z^T H_PP(0)^-1 Z / rho_tot`, scored `norm(R S_cc R - I)^2` with `R = S_target^-1/2` (`s_metric`), or in stiffness space `norm(T S_cc^-1 T - I)^2` with `T = S_target^1/2` (`s_metric_inverse`) |

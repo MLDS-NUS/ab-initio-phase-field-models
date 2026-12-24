@@ -157,7 +157,7 @@ Other keys are documentation of the system and are not read.
 | `sigma` | training, rollouts, noise | the coarse-graining width, in the system's length unit |
 | `k_cut` | nothing: a record | the mode-extraction cutoff the system's archives were made with; `aipf modes` takes it as the required `--k-cut` |
 | `mode_fields` | `aipf modes` | `"per_type"` (one channel per species) or a tuple of combinations, [data.md](data.md#modes) |
-| `estimator` | training | `"weak"`, `"weak_mid"` or `"savgol"`, [training.md](training.md#windows) |
+| `estimator` | training | `"weak"`, `"weak_mid"`, `"savgol"` or `"pair"`, [training.md](training.md#windows) |
 | `h_inv_eps` | training | the regulariser of the drift residual's `1/(k^2 + eps)` |
 | `k_max` | training | the drift band `k <= k_max`; `None` is `4 / sigma` |
 | `k_fit_stat` | pressure-keyed anchors | the largest shell wavenumber of the structure-factor anchor |

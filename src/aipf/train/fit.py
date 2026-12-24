@@ -144,7 +144,9 @@ def _window_from_system(system: System) -> WindowSettings:
         savgol_window=_declared(block, "savgol_window", where),
         savgol_poly=_declared(block, "savgol_poly", where),
         # optional: a system that declares no band scatters every stored mode
-        band_k_max=block.get("band_k_max"))
+        band_k_max=block.get("band_k_max"),
+        # optional, "pair" only: absent takes the stencil's own coefficient
+        pair_c=block.get("pair_c"))
 
 
 def _weighting_from_system(system: System, k_max: float) -> RunWeighting:
