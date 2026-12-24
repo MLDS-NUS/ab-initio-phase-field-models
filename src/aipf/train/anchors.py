@@ -488,22 +488,29 @@ def _channel_one_fraction(x, x_channel: int):
 
 
 def _eos_rows(path: Path, col, pressure: float, pressure_unit: float,
-              x_channel: Optional[int]):
+              x_channel: Optional[int], t_min: Optional[float] = None):
     """``(rho, T, P_target)``: one absolute-pressure anchor per ok row, at the declared pressure
     times ``pressure_unit``; ``x`` is the fraction of channel ``x_channel``, or with ``x_columns``
-    one fraction per channel and ``rho = n x`` (every row, pure ones too)."""
+    one fraction per channel and ``rho = n x`` (every row, pure ones too). With ``t_min``, only rows at
+    ``T > t_min`` are kept."""
+    empty = f"no usable equation-of-state row in {path}"
+    if t_min is not None:
+        empty += f" above T_min={t_min}"
     if "x_columns" in col:
         rows = [(n * np.asarray(x, dtype=np.float64), temperature)
                 for x, temperature, n in measured_rows(
-                    path, **{name: col[name] for name in EOS_VECTOR_COLUMNS})]
+                    path, **{name: col[name] for name in EOS_VECTOR_COLUMNS})
+                if t_min is None or temperature > t_min]
         if not rows:
-            raise ValueError(f"no usable equation-of-state row in {path}")
+            raise ValueError(empty)
         target = np.full(len(rows), float(pressure) * float(pressure_unit))
         return (_f32(np.stack([r[0] for r in rows])),
                 _f32(np.asarray([r[1] for r in rows])), _f32(target))
     rho, T = [], []
     for x, temperature, n in measured_rows(path, **{name: col[name]
                                                     for name in EOS_COLUMNS}):
+        if t_min is not None and not temperature > t_min:
+            continue
         if int(x_channel) == 1:
             rho.append([(1.0 - x) * n, x * n])
         elif int(x_channel) == 0:
@@ -514,7 +521,7 @@ def _eos_rows(path: Path, col, pressure: float, pressure_unit: float,
                 f"channel 0 or channel 1")
         T.append(temperature)
     if not rho:
-        raise ValueError(f"no usable equation-of-state row in {path}")
+        raise ValueError(empty)
     target = np.full(len(rho), float(pressure) * float(pressure_unit))
     return (_f32(np.asarray(rho)), _f32(np.asarray(T)), _f32(target))
 
@@ -737,6 +744,10 @@ class AnchorTables:
         if key == "pressure":
             return cls.load_by_pressure(system, **declared)
         if key == "temperature":
+            if "pressure_T_gate" in declared:
+                raise ValueError(
+                    "pressure_T_gate gates pressure-keyed equation-of-state rows; tables keyed "
+                    "by temperature carry none")
             return cls.load_by_temperature(system, **declared)
         raise ValueError(
             f"tables key={key!r} is not one of {TABLE_KEYS}: the coordinate "
@@ -789,9 +800,10 @@ class AnchorTables:
                          eos_columns: Mapping[str, Any],
                          row_weight: Optional[Mapping[str, Any]],
                          pressure_floor: Optional[float],
-                         w0: Mapping[str, Any]) -> "AnchorTables":
-        """Read the three declared tables (tracked copy first, then ``system.paths.raw()``); every argument required,
-        no partial load.
+                         w0: Mapping[str, Any],
+                         pressure_T_gate: bool = False) -> "AnchorTables":
+        """Read the three declared tables (tracked copy first, then ``system.paths.raw()``); every
+        argument is required except ``pressure_T_gate`` (default off), no partial load.
 
         Declared on ``system``: ``anchor_rules.T_min_by_pressure``, ``defaults["k_fit_stat"]``,
         ``constants["kB"]``.
@@ -802,7 +814,9 @@ class AnchorTables:
         channel ``system.table_keys["x_channel"]``. Beyond two (the vector form): one fraction per channel,
         ``columns["composition"]`` a tuple and ``eos_columns["x_columns"]``, plus ``columns["active"]``,
         and ``row_weight["value"]`` may be ``None`` (``error`` already relative); rows with fewer than two
-        species feed ``L_P`` alone."""
+        species feed ``L_P`` alone.
+        ``pressure_T_gate``: keep an equation-of-state row only at ``T > anchor_rules.T_min_by_pressure[P]``,
+        the rule the other anchors use; no-op for a pressure the table does not name."""
         w0 = _w0_route(w0)
         root, tracked = system.paths.raw, tracked_tables(system.name)
         m_paths = _resolve(root, m_table, "m_table", tracked)
@@ -843,7 +857,8 @@ class AnchorTables:
                    for v, p in s_paths]
         b_parts = [_bulk_rows(p, col, floor_at(v), x_channel, row_weight)
                    for v, p in s_paths]
-        e_parts = [_eos_rows(p, eos_col, v, pressure_unit, x_channel)
+        e_parts = [_eos_rows(p, eos_col, v, pressure_unit, x_channel,
+                             floor_at(v) if pressure_T_gate else None)
                    for v, p in eos_paths]
 
         m_rho, m_T, m_target = _cat([p[:3] for p in m_parts])

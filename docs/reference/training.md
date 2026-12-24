@@ -248,6 +248,33 @@ A row is kept when its `phase` column is true and its temperature is above
 `constants["kB"]` are read too. Weights are normalised to mean one, and the shells and the bulk anchor
 take the same ones.
 
+The equation-of-state rows that feed `L_P` are not gated by default. The tables key `pressure_T_gate`
+(absent: `False`) applies the same strict gate to them, so a row at pressure `P` is used only when
+
+$$
+T > T_{\min}(P),
+$$
+
+with `T_min(P)` read from `anchor_rules.T_min_by_pressure`. A pressure the table does not name, and an
+empty table, leave the rows as they are. A pressure at which the gate keeps no row is refused.
+
+For HHe, `T_min(P)` is an MD estimate of the critical temperature at that pressure:
+
+| `P` (GPa) | `T_min` (K) | source |
+|---|---|---|
+| 200 | 6100 | recorded with the MD data |
+| 400 | 7800 | recorded with the MD data |
+| 600 | 8800 | recorded with the MD data |
+| 800 | 8973 | extrapolated from single-phase MD |
+
+The 800 GPa value is the temperature at which the extrapolation of
+
+$$
+1 / S_{cc}(k \to 0,\; x = 0.5)
+$$
+
+along single-phase MD temperatures reaches zero.
+
 The composition is declared in one of two forms, and each count of channels has exactly one:
 
 | channels | `columns["composition"]` | `eos_columns` | also |
