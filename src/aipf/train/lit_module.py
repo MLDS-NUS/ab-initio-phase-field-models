@@ -17,7 +17,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torchmetrics import MeanMetric
 
 from aipf.functional.base import FreeEnergyModel
-from aipf.losses import l_bulk, l_dyn, l_m, l_p_absolute, l_p_variance, l_s
+from aipf.losses import l_bulk, l_dyn, l_dyn_pair, l_m, l_p_absolute, l_p_variance, l_s
 from aipf.spectral import OpsCache, SpectralOps, SpectralOps2D, ops_ndim
 from aipf.train.config import TrainConfig
 
@@ -136,6 +136,41 @@ class LitModule(L.LightningModule):
                      alpha=self.config.alpha_loss, eps=self.config.h_inv_eps,
                      sample_weight=sample_weight)
 
+    def pair_drift_loss(self, rho_hat_states: torch.Tensor, lam: torch.Tensor,
+                        target_hat: torch.Tensor, correction_hat: torch.Tensor,
+                        pair_c: torch.Tensor, boxes: torch.Tensor, T: torch.Tensor, *,
+                        sample_weight: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """The paired weak-form drift residual, through :func:`aipf.losses.l_dyn_pair`.
+
+        ``rho_hat_states`` ``(B, 2 n, n_species, ...)`` holds block a's ``n`` nodes then block b's,
+        ``lam`` ``(B, n)`` their weights, ``target_hat`` and ``correction_hat`` ``(B, n_species, ...)``
+        the target ``Y`` and the correction ``V``, ``pair_c`` ``(B,)``; block a is fitted to
+        ``Y + c V``, block b to ``Y - c V``, and the two per-sample values are averaged."""
+        if self.config.sigma is None:
+            raise ValueError("pair_drift_loss needs config.sigma (no default)")
+        B, n_s = rho_hat_states.shape[:2]
+        n = n_s // 2
+        if n_s != 2 * lam.shape[-1]:
+            raise ValueError(
+                f"rho_hat_states holds {n_s} states per sample and lam {lam.shape[-1]} node "
+                f"weights: a paired sample holds two blocks of one state per weight")
+        ops = self._ops_for(rho_hat_states.shape[2:], rho_hat_states.device)
+        filt = ops.sigma_filter(boxes, self.config.sigma)          # (B,1,...)
+        states = rho_hat_states * filt.unsqueeze(1)
+        flat = states.reshape(B * n_s, *states.shape[2:])
+        pred = self.model(flat, boxes.repeat_interleave(n_s, dim=0),
+                          T.repeat_interleave(n_s, dim=0))
+        pred = pred.reshape(B, 2, n, *pred.shape[1:])
+        nu = lam.to(pred.real.dtype).view(B, 1, n, *_STATE_WEIGHT_VIEW[ops_ndim(ops)])
+        blocks = (nu * pred).sum(dim=2)
+        y = target_hat * filt
+        cv = pair_c.view(B, *([1] * (y.dim() - 1))) * (correction_hat * filt)
+        k2 = ops.k2(boxes)
+        band = ops.band_mask(boxes, self.resolved_k_max())
+        return l_dyn_pair(y + cv - blocks[:, 0], y - cv - blocks[:, 1], k2, ops.MULT, band,
+                          alpha=self.config.alpha_loss, eps=self.config.h_inv_eps,
+                          sample_weight=sample_weight)
+
     def mobility_loss(self, M_pred: torch.Tensor, M_target: torch.Tensor, *,
                        row_weight: Optional[torch.Tensor] = None,
                        active: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -199,9 +234,15 @@ class LitModule(L.LightningModule):
 
         if "drift" in batch:
             d = batch["drift"]
-            drift = self.drift_loss(
-                d["rho_hat_states"], d["lam"], d["target_hat"], d["boxes"],
-                d["T"], sample_weight=d.get("sample_weight"))
+            if "correction_hat" in d:
+                # a "pair" batch: the paired residual is this run's L_dyn
+                drift = self.pair_drift_loss(
+                    d["rho_hat_states"], d["lam"], d["target_hat"], d["correction_hat"],
+                    d["pair_c"], d["boxes"], d["T"], sample_weight=d.get("sample_weight"))
+            else:
+                drift = self.drift_loss(
+                    d["rho_hat_states"], d["lam"], d["target_hat"], d["boxes"],
+                    d["T"], sample_weight=d.get("sample_weight"))
             parts["L_dyn"] = drift
             total = total + self.config.lambda_dyn * drift
 

@@ -95,12 +95,17 @@ checked, and `kwargs` carries `grid` and `nyquist_mask`
 
     Variant(functional, mobility, checkpoint, defaults)
 
-A second model of the same system, sharing its constants, paths and data. `checkpoint` is a
-`Checkpoint` or `None`; `mobility` is `None` only beside a functional with a `factory`; `defaults`
-replaces top-level keys of the system's `defaults`. A variant's
+A second model of the same system; it shares the system's constants, paths and data declarations.
+`checkpoint` is a `Checkpoint` or `None`; `mobility` is `None` only beside a functional with a
+`factory`; `defaults` replaces top-level keys of the system's `defaults`. A variant's
 name is one directory name: its tracked checkpoint sits at
 `data/<system>/ckpt/published/<name>/final.ckpt`. The reduced-unit system declares two, `fh` and
-`landau`, the Flory-Huggins and Landau square-gradient baselines.
+`landau`, the Flory-Huggins and Landau square-gradient baselines. The H/He system declares one,
+`ptc`, a model with the published architecture and training settings, trained from scratch with the
+paired estimator and the temperature gate on the pressure anchor rows. On the same rows, the
+structure-factor (`S`) targets of the anchor tables it read differ from those the published model
+was fitted to by up to about 8 %, the bulk `S_cc(0)` targets by up to about 3 % and the mobility
+targets by up to about 1 % ([training.md](training.md#the-hhe-ptc-model)).
 
 ## TrustDomain
 
@@ -157,7 +162,7 @@ Other keys are documentation of the system and are not read.
 | `sigma` | training, rollouts, noise | the coarse-graining width, in the system's length unit |
 | `k_cut` | nothing: a record | the mode-extraction cutoff the system's archives were made with; `aipf modes` takes it as the required `--k-cut` |
 | `mode_fields` | `aipf modes` | `"per_type"` (one channel per species) or a tuple of combinations, [data.md](data.md#modes) |
-| `estimator` | training | `"weak"`, `"weak_mid"` or `"savgol"`, [training.md](training.md#windows) |
+| `estimator` | training | `"weak"`, `"weak_mid"`, `"savgol"` or `"pair"`, [training.md](training.md#windows) |
 | `h_inv_eps` | training | the regulariser of the drift residual's `1/(k^2 + eps)` |
 | `k_max` | training | the drift band `k <= k_max`; `None` is `4 / sigma` |
 | `k_fit_stat` | pressure-keyed anchors | the largest shell wavenumber of the structure-factor anchor |

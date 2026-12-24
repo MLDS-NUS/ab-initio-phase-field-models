@@ -1064,6 +1064,27 @@ def test_a_declared_band_trains_a_stored_ball_that_overflows_the_grid(tmp_path):
     assert len(steps["loss"]) == 1 and np.isfinite(steps["loss"][0])
 
 
+def test_the_pair_estimator_trains_and_validates_with_its_declared_coefficient(tmp_path):
+    """``estimator: "pair"`` with a training-block ``pair_c``: the coefficient reaches the window and
+    is no :class:`TrainConfig` field, and a step trains with a validation run beside it."""
+    import dataclasses
+
+    from aipf.train.fit import _config_from_system, _window_from_system
+
+    system, sources = _demo_system_with_modes(tmp_path, n_runs=2)
+    defaults = dict(system.defaults, estimator="pair")
+    defaults["training"] = dict(defaults["training"], n_states=2, pair_c=1.5)
+    paired = dataclasses.replace(system, defaults=defaults)
+    window = _window_from_system(paired)
+    assert window.estimator == "pair" and window.pair_c == 1.5
+    assert "pair_c" not in _config_from_system(paired)
+    run = fit(paired, run_name="pair", sources=sources, steps=1, seed=0,
+              resume_optimizer=False, root=tmp_path / "data", device="cpu",
+              log_every_step=True)
+    steps = json.loads((run / "steps.json").read_text())
+    assert len(steps["loss"]) == 1 and np.isfinite(steps["loss"][0])
+
+
 def test_source_declared_whose_runs_are_all_excluded_is_refused_before_a_run(
         monkeypatch, tmp_path, capsys):
     """The CLI's check honours the exclusions, so a source with nothing left fails before any load."""

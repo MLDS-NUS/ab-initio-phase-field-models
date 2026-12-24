@@ -223,6 +223,62 @@ def test_the_temperature_floor_is_keyed_on_the_declared_control_value(
     assert filtered.rows()["anchor_P"] == unfiltered.rows()["anchor_P"]
 
 
+def _with_floors(system, floors):
+    import dataclasses
+    return dataclasses.replace(system, anchor_rules=AnchorRules(dict(floors)))
+
+
+def test_the_pressure_gate_is_strict(tiny_tables, tmp_path):
+    """A floor equal to a manifold temperature removes that temperature's rows too."""
+    system, declared = tiny_tables
+    lines = (tmp_path / "tier" / "manifold.csv").read_text().split()[1:]
+    cells = [line.split(",") for line in lines]
+    temperatures = [float(c[1]) for c in cells if c[3] == "fine"]
+    t_min = sorted(temperatures)[1]
+    above = [T for T in temperatures if T > t_min]
+    assert 0 < len(above) < len(temperatures) - 1
+    gated = AnchorTables.load(_with_floors(system, {100.0: t_min}),
+                              pressure_T_gate=True, **declared)
+    assert gated.rows()["anchor_P"] == len(above)
+    assert bool((gated.pressure_T > t_min).all())
+    assert gated.pressure_rho.shape[0] == gated.pressure_target.shape[0] == len(above)
+
+
+@pytest.mark.parametrize("floors", [{}, {50.0: 2500.0}])
+def test_the_pressure_gate_is_a_no_op_without_a_floor(tiny_tables, floors):
+    system, declared = tiny_tables
+    system = _with_floors(system, floors)
+    off = AnchorTables.load(system, **declared)
+    on = AnchorTables.load(system, pressure_T_gate=True, **declared)
+    for name in ("pressure_rho", "pressure_T", "pressure_target"):
+        assert torch.equal(getattr(on, name), getattr(off, name)), name
+
+
+def test_the_pressure_gate_leaves_the_other_anchors_alone(tiny_tables):
+    import dataclasses
+
+    system, declared = tiny_tables
+    system = _with_floors(system, {100.0: 2500.0})
+    off = AnchorTables.load(system, **declared)
+    on = AnchorTables.load(system, pressure_T_gate=True, **declared)
+    assert on.rows()["anchor_P"] < off.rows()["anchor_P"]
+    for field in dataclasses.fields(off):
+        if field.name.startswith(("mobility_", "shell_", "bulk_")):
+            a, b = getattr(on, field.name), getattr(off, field.name)
+            if isinstance(b, torch.Tensor):
+                assert torch.equal(a, b), field.name
+            else:
+                assert a is None and b is None, field.name
+
+
+def test_the_pressure_gate_refuses_to_empty_a_manifold(tiny_tables):
+    system, declared = tiny_tables
+    # above every manifold temperature; the anchor tables are cut to no rows by the same floor
+    with pytest.raises(ValueError, match="above T_min=5000"):
+        AnchorTables.load(_with_floors(system, {100.0: 5000.0}),
+                          pressure_T_gate=True, **declared)
+
+
 def test_the_declared_pressure_unit_scales_the_manifold_target(tiny_tables):
     system, declared = tiny_tables
     half = AnchorTables.load(system, **declared)
@@ -558,6 +614,14 @@ def test_temperature_keyed_rows_are_the_mean_and_its_inverse_standard_error(
     assert torch.equal(tables.mobility_target.reshape(-1),
                        torch.tensor([0.02, 0.03]))
     assert torch.equal(tables.bulk_zvec, torch.ones(2, 1))
+
+
+@pytest.mark.parametrize("gate", [True, False])
+def test_temperature_keyed_tables_refuse_the_pressure_gate_by_name(tmp_path, gate):
+    declared = _write_temperature_tables(tmp_path / "t")
+    with pytest.raises(ValueError, match="pressure_T_gate gates pressure-keyed equation-of-state "
+                                         "rows; tables keyed by temperature carry none"):
+        AnchorTables.load(_one_field(tmp_path), **declared, pressure_T_gate=gate)
 
 
 def test_temperature_keyed_tables_refuse_more_than_one_channel(tmp_path):

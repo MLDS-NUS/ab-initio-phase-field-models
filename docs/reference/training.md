@@ -124,12 +124,98 @@ A run's frames are cut into windows; each window gives the drift target of its c
 
 | key | admissible | meaning |
 |---|---|---|
-| `defaults["estimator"]` | `weak`, `weak_mid`, `savgol` | the weak-form estimator over `[c - w + 1, c + w]`, its midpoint variant, or Savitzky-Golay taps |
+| `defaults["estimator"]` | `weak`, `weak_mid`, `savgol`, `pair` | the weak-form estimator over `[c - w + 1, c + w]`, its midpoint variant, Savitzky-Golay taps, or the paired weak-form estimator over `[c - 2w + 1, c + 2w]` (below) |
 | `half_width` | int >= 1 | `w`, the half width in frames |
-| `n_states` | int >= 1 | states per window |
+| `n_states` | int >= 1 | states per window; under `pair`, nodes per block, at most `w` |
 | `stride` | int >= 1 | frames between window centres |
 | `savgol_window`, `savgol_poly` | odd int, int; `None` unless `savgol` | the tap shape |
 | `band_k_max` | positive float, optional | keep only the modes with `k <= band_k_max` in at least one box the run visits, before scattering onto the grid. Absent: every stored mode, which must then fit the grid |
+| `pair_c` | finite float, optional; `pair` only | the coefficient `c` of the paired correction. Absent: computed from the stencil (below) |
+
+### The paired estimator
+
+Write `dt` for the frame interval, `w` for the half width, `t` for a window centre (the `c` of the
+table above) and `X[s]` for the stored modes of frame `s`. The weak-form target at `t` is the
+difference of the means of the two blocks of `w` frames on either side of it,
+
+$$
+Y(t) = \frac{\overline{X}_{(t,\,t+w]} - \overline{X}_{(t-w,\,t]}}{w\,dt},
+$$
+
+and the correction compares it with the targets one block earlier and one block later:
+
+$$
+V(t) = Y(t) - \tfrac{1}{2}\big(Y(t-w) + Y(t+w)\big).
+$$
+
+Block a is frames `t - w + 1, ..., t` and block b frames `t + 1, ..., t + w`. Each block is sampled
+at `n = n_states` nodes, the in-block offsets `r_i = floor((2i + 1) w / (2n))`, `i = 0, ..., n - 1`
+(`2, 7, 12, 17, 22` for `w = 25`, `n = 5`), with the uniform weights `nu_i = 1/n`. The model's drift
+`F` is averaged over each block's nodes,
+
+$$
+F_a = \sum_{i=0}^{n-1} \nu_i\, F\big(X[t - w + 1 + r_i]\big), \qquad
+F_b = \sum_{i=0}^{n-1} \nu_i\, F\big(X[t + 1 + r_i]\big),
+$$
+
+and each block is fitted to its own end of the corrected target,
+
+$$
+r_a = Y + c\,V - F_a, \qquad r_b = Y - c\,V - F_b .
+$$
+
+The states and both targets pass through the same `sigma` filter as under `weak`. A sample scores
+the mean of its two residuals,
+
+$$
+\ell = \tfrac{1}{2}\big(q(r_a) + q(r_b)\big),
+$$
+
+where `q` is the per-sample reduction of `L_dyn` ([Losses](#losses)), and `L_dyn` is the weighted
+batch mean of these scores, as under `weak`. A sample holds `2n` states (block a's nodes, then block
+b's), the node weights, `Y`, `V` and `c`. At `w = 1` with one node the target is
+`(X[t+1] - X[t]) / dt`, the states are `X[t]` and `X[t+1]`, and `c = 1`.
+
+The centres are the weak-form centres `w - 1, w - 1 + stride, ...` whose four blocks lie inside the
+run, `t - 2w + 1 >= 0` and `t + 2w <= n_frames - 1`. The first is `w - 1 + stride * ceil(w / stride)`
+(54 for `w = 25`, `stride = 10`), not `2w - 1` unless that lies on the lattice. A sample reads the
+frames `[t - 2w + 1, t + 2w]`; its cell (box) is the mean over the inner window `[t - w + 1, t + w]`,
+as under `weak`, and all four blocks are scattered in it. The run weights are those of `weak`: they
+probe the weak target.
+
+The coefficient `c` is a constant of the sampling stencil (`w`, the nodes and their weights). It does
+not change with time, state or training, and is computed once, when the dataset is built
+(`aipf.train.dataset.pair_coefficient`). It is the value for which a least-squares fit of a linear
+drift `theta x` to a stationary Ornstein-Uhlenbeck mode with relaxation rate `R` returns
+`theta = R`, in the limit `R w dt -> 0`. On a window of `4w` frames `0, ..., 4w - 1` with the
+centre `t = 2w - 1`, write `Y` and `V` at `dt = 1` and the two blocks' node averages
+`M_a = sum_i nu_i e_{t-w+1+r_i}`, `M_b = sum_i nu_i e_{t+1+r_i}` as vectors over the frames
+(`e_s` the unit vector of frame `s`), and `L_jk = |j - k|`. Then
+
+$$
+c = \frac{2 - (M_a + M_b)^\top L\, Y}{(M_a - M_b)^\top L\, V}.
+$$
+
+The limit ignores a weak dependence on the decay rate: for `w = 25` with five nodes (the HHe window
+shape), `c` is 1.9763 at `R w dt = -0.0025` against 1.9778 in the limit, about 0.1 %. The continuum
+rule
+
+$$
+c \approx \frac{1 + 2\bar\rho}{\tfrac{1}{2} + 3\,(\bar\rho - m_2)}, \qquad
+\rho_i = \frac{r_i + 1/2}{w}, \quad \bar\rho = \sum_i \nu_i\, \rho_i, \quad
+m_2 = \sum_i \nu_i\, \rho_i^2,
+$$
+
+is a large-`w` approximation and is wrong at small `w`: at `w = 1` it gives 1.6, where the exact
+value is 1. A `pair_c` in the training block overrides the computed value.
+
+| `w` | nodes `r_i` | `c` |
+|---|---|---|
+| 25 | 2, 7, 12, 17, 22 | 1.977848 |
+| 25 | 12 | 1.598465 |
+| 25 | all 25 frames | 1.996805 |
+| 2 | 0, 1 | 1.6 |
+| 1 | 0 | 1 |
 
 ## Split, loader, weighting
 
@@ -184,7 +270,7 @@ does not read them, except the kernel hinge's shape keys and `L_conv`'s source k
 
 | term | what |
 |---|---|
-| `L_dyn` | the weak-form drift residual, `sum(band (alpha r^2 + (1 - alpha) r^2 / (k^2 + eps))) / n_band`, a batch mean over the band `0 < k <= k_max` |
+| `L_dyn` | the weak-form drift residual, `sum(band (alpha r^2 + (1 - alpha) r^2 / (k^2 + eps))) / n_band`, a batch mean over the band `0 < k <= k_max`; under the `pair` estimator, each sample's value is the mean of the values of its two block residuals ([The paired estimator](#the-paired-estimator)) |
 | `L_M` | the mobility anchor, `norm(M_pred - M_target)^2 / norm(M_target)^2` per row (Frobenius norms; over the row's active block, beyond two channels) |
 | `L_S` | the structure-factor shells `0 < k <= k_fit_stat`: the model's `H(k)` against `kB T S(k)^-1` (on the row's active block `S_PP(k)`, beyond two channels) |
 | `L_bulk` | `k = 0`: `S_cc(0) = kB T z^T H(0)^-1 z / rho_tot` against the measured value; beyond two channels the `m x m` block `kB T Z^T H_PP(0)^-1 Z / rho_tot`, scored `norm(R S_cc R - I)^2` with `R = S_target^-1/2` (`s_metric`), or in stiffness space `norm(T S_cc^-1 T - I)^2` with `T = S_target^1/2` (`s_metric_inverse`) |
@@ -247,6 +333,33 @@ A row is kept when its `phase` column is true and its temperature is above
 `anchor_rules.T_min_by_pressure` at that pressure (every temperature when none is declared). `defaults["k_fit_stat"]` and
 `constants["kB"]` are read too. Weights are normalised to mean one, and the shells and the bulk anchor
 take the same ones.
+
+The equation-of-state rows that feed `L_P` are not gated by default. The tables key `pressure_T_gate`
+(absent: `False`) applies the same strict gate to them, so a row at pressure `P` is used only when
+
+$$
+T > T_{\min}(P),
+$$
+
+with `T_min(P)` read from `anchor_rules.T_min_by_pressure`. A pressure the table does not name, and an
+empty table, leave the rows as they are. A pressure at which the gate keeps no row is refused.
+
+For HHe, `T_min(P)` is an MD estimate of the critical temperature at that pressure:
+
+| `P` (GPa) | `T_min` (K) | source |
+|---|---|---|
+| 200 | 6100 | recorded with the MD data |
+| 400 | 7800 | recorded with the MD data |
+| 600 | 8800 | recorded with the MD data |
+| 800 | 8973 | extrapolated from single-phase MD |
+
+The 800 GPa value is the temperature at which the extrapolation of
+
+$$
+1 / S_{cc}(k \to 0,\; x = 0.5)
+$$
+
+along single-phase MD temperatures reaches zero.
 
 The composition is declared in one of two forms, and each count of channels has exactly one:
 
@@ -385,6 +498,40 @@ checkpoint records none and is refused, so start from one with `no`. The publish
 local net's linear skip `g_net.w2.weight` frozen, so its one group has 15 tensors against 16 here.
 A fresh run is built
 under the model stream of `--seed`, and does not reproduce a published run's own initialisation.
+
+## The HHe `ptc` model
+
+The H/He system declares a second model beside the published one, the variant `ptc`
+([system.md](system.md#variant)). It is a model with the published architecture and training
+settings, trained from scratch with the paired estimator
+([The paired estimator](#the-paired-estimator)) and with the temperature gate on the
+equation-of-state rows that feed `L_P` ([Anchor tables](#anchor-tables)). The other settings are the
+published ones: sources and source weights, window (`w = 25`, five nodes, stride 10), anchor rules,
+loss weights, optimiser, schedule and `penalty_seed` 2. The data are not all the same: on the same
+rows, the structure-factor (`S`) targets of the anchor tables it read differ from those the
+published model was fitted to by up to about 8 %, the bulk `S_cc(0)` targets by up to about 3 % and
+the mobility targets by up to about 1 %. The variant replaces `defaults["estimator"]` and three
+values of the training block:
+
+| key | published | `ptc` |
+|---|---|---|
+| `defaults["estimator"]` | `weak` | `pair` |
+| `lambda_dyn` | `1.0` | `1.015` |
+| `pair_c` | absent | `200 / 101` |
+| `tables["pressure_T_gate"]` | absent | `True` |
+
+With `lambda_dyn = 1.015` the paired term's root-mean-square gradient norm at initialisation equals
+the weak-form term's at weight one. `pair_c = 200 / 101 = 1.9802` is the continuum rule at `w = 25`
+with five nodes, the value the model was trained with; the stencil's own value is 1.9778.
+
+`--variant ptc` selects it in `aipf train`, `aipf diagnose` and `aipf rollout`
+([cli.md](cli.md#--variant)); `--ckpt published` and `--init-from-published` then read its tracked
+checkpoint, `data/hhe/ckpt/published/ptc/final.ckpt`, the weights of training seed 2 after its 30
+epochs:
+
+    aipf diagnose --system hhe --variant ptc --ckpt published --stage kappa
+
+The bundled sample holds one weak window per run and does not train this variant.
 
 ## Two dimensions
 

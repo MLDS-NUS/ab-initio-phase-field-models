@@ -33,6 +33,7 @@ TRACKED = {
     ("lj", None): "data/lj/ckpt/published/final.ckpt",
     ("lj", "fh"): "data/lj/ckpt/published/fh/final.ckpt",
     ("lj", "landau"): "data/lj/ckpt/published/landau/final.ckpt",
+    ("hhe", "ptc"): "data/hhe/ckpt/published/ptc/final.ckpt",
 }
 KEYS = sorted(TRACKED, key=str)
 

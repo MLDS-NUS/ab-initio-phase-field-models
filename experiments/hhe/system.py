@@ -2,13 +2,15 @@
 
 Every value reproduces the published model, whose tracked checkpoint carries its training
 configuration as ``hyper_parameters`` (``hparams`` below; ``mk`` is ``hparams["model_kwargs"]``).
+The variant ``ptc`` is a model with the published architecture and training settings, trained from
+scratch with the paired drift estimator and the temperature gate on the pressure anchor rows.
 Energies in eV, lengths in Angstrom, temperatures in K, pressures in GPa.
 """
 
 from aipf.paths import Paths
 from aipf.system import (AnchorRules, Checkpoint, Functional, MdSettings,
                          Mobility, Noise, PreparationRules, System,
-                         TrustDomain)
+                         TrustDomain, Variant)
 
 _K_B = 8.617333262e-5  # eV/K
 
@@ -32,6 +34,149 @@ _EOS_MANIFOLDS = {  # keyed by pressure, relative to the system root
 }
 
 
+# mk, minus m_table (the build opens no file); ideal_form, u_form and f_exc_form are not saved and take the
+# values the saved model was built with.
+_FUNCTIONAL = Functional(
+    form="nonlocal_kernel", local="mlp", kernel="radial_mlp",
+    kwargs=dict(
+        grid=(16, 16, 64), R_cut=4.5, rho_ref=(0.35, 0.33),
+        h_u=16, h_g=32, h_w=16, h_m=16,
+        fexc_T_ref=8000.0, T_ref=10000.0, rho_eps=1e-5,
+        activation="gelu", g_form="mlp",
+        enable_TlnT=True, enable_T2=False, tbasis_ortho=True,
+        gauge_fix=False, disable_u=False, disable_g=False,
+        u_form="mlp", f_exc_form="split", ideal_form="gas",  # not saved
+        h_g_hat=16, h_g_tilde=16,  # not saved; mandatory with TlnT
+        tbasis_ortho_window=(_K_B * 9000.0, _K_B * 12000.0),  # 9000-12000 K as an energy
+        tbasis_ortho_points=13,
+        kernel_n_quad=512, kernel_n_k_table=513, kernel_k_table_max=8.0,  # read off the kernel buffers
+        local_input_scale=False,  # no mk["fexc_input_scale"]: the nets read raw rho
+        nyquist_mask=True,  # grad and div zero the Nyquist wavenumber (the odd-order masks)
+    ),
+)
+
+# mk["m_form"] / mk["m_T_form"]; the prefactor is the saved model's, NOT the constructor default.
+_MOBILITY = Mobility(
+    form="mlp_scaled", T_form="none",
+    kwargs=dict(arrhenius_shared_Ea=False,
+                mobility_prefactor="partial_density",  # the sqrt(rho) sandwich
+                mobility_input_ref=None),  # no mk["m_input_scale"]: the net reads raw rho
+)
+
+
+# aipf.train.fit's own vocabulary for the loader and the anchors, the published model's.
+_TRAINING = {
+    "source_root": {"tier": "raw", "path": "fields"},  # <raw>/fields/...
+    # the bundled sample, data/hhe/sample: one run per source, cut to one training window
+    # and the modes with max |n_i| <= 2, beside the tables the anchors read. `aipf train --source
+    # sample` trains on it with no raw root; it runs the pipeline and carries no physics.
+    # Roots are relative to data/hhe/sample.
+    "sample": {
+        "cube_200": {"root": "modes/modes_200GPa", "pattern": "cube_x0.05_T02000",
+                     "grid": (24, 24, 24)},
+        "cube_400": {"root": "modes/modes_400GPa", "pattern": "cube_x0.05_T03000",
+                     "grid": (24, 24, 24)},
+        "cube_600": {"root": "modes/modes_600GPa", "pattern": "cube_x0.05_T03000",
+                     "grid": (24, 24, 24)},
+        "cube_800": {"root": "modes/modes_800GPa", "pattern": "cube_x0.05_T02000",
+                     "grid": (24, 24, 24)},
+        "slab_800": {"root": "modes/modes_800GPa", "pattern": "slab_xl0.00_xr0.90_T02000",
+                     "grid": (16, 16, 64)},
+    },
+    "half_width": 25,      # frames
+    "n_states": 5,
+    "stride": 10,          # frames between window centres
+    "savgol_window": None,  # the weak estimator reads no taps
+    "savgol_poly": None,
+    "run_weighting": "inverse_band_power",
+    "run_weight_probe_every": 100,  # 10 * stride
+    "val_split": "random",
+    "val_fraction": 0.1,
+    "split_seed": 316,
+    "val_labels": ((0.1, 0.9),),  # inert under a random split
+    "batch_size": 16,
+    "num_workers": 0,  # throughput only
+    "pin_memory": False,
+    "drop_last": False,  # DataLoader default
+    "order": "shuffled",
+    "lambda_dyn": 1.0,  # the drift weight, not saved: 1
+    "bulk_residual": "relative_inverse",
+    "eta_min": 1e-6,  # hparams["eta_min"]
+    "grad_clip": 1.0,  # the Trainer's
+    # The two hinge penalties draw from one stream seeded here.
+    "penalty_seed": 2,
+    "conv_T_measure": "log_uniform",  # T ~ 1/T on trust_domain.T_range
+    "gamma_paths": {
+        "eos_csvs": dict(_EOS_MANIFOLDS),  # hparams["eos_csvs"]; order = manifold index
+        "eos_columns": dict(_EOS_COLUMNS),
+        "x_grid": (0.11, 0.89, 0.02),  # x_lo, x_hi, h
+        "poly_degree": 4,
+        "T_measure": "uniform",
+        "q_floor": 1e-6,
+    },
+    # AnchorTables.load(**tables): relative paths keyed by pressure, published model order.
+    "tables": {
+        "key": "pressure",  # one fdt_<P>GPa file per pressure
+        # H0 at k = 0 through the kernel's own k path
+        "w0": {"route": "evaluator"},
+        "m_table": {
+            800.0: "fields/fdt_800GPa/M_table.npz",
+            200.0: "fields/fdt_200GPa/M_table.npz",
+            400.0: "fields/fdt_400GPa/M_table.npz",
+            600.0: "fields/fdt_600GPa/M_table.npz",
+        },
+        "s_table": {
+            800.0: "fields/fdt_800GPa/S_table.npz",
+            200.0: "fields/fdt_200GPa/S_table.npz",
+            400.0: "fields/fdt_400GPa/S_table.npz",
+            600.0: "fields/fdt_600GPa/S_table.npz",
+        },
+        "eos_csvs": dict(_EOS_MANIFOLDS),  # the diagnosis's four manifolds
+        "pressure_unit": _GPA_IN_MODEL_PRESSURE,
+        "eos_columns": dict(_EOS_COLUMNS),
+        "row_weight": None,  # every row the same
+        "pressure_floor": None,  # the pure relative form
+        "columns": {  # np.load(...).files of the tables above
+            "phase": "single_phase",
+            "temperature": "T_K",
+            "densities": ("rho_H", "rho_He"),
+            "composition": "x_He",
+            "mobility": "M_kappa0",
+            "shells": "k_shells",
+            "structure": "S_k",
+            "bulk_target": "Scc0",
+            "bulk_sigma": "sigma_OZ",
+            "bulk_ok": "oz_ok",
+        },
+    },
+}
+
+
+#: ``ptc``: the published architecture and training settings, the seed included, trained from
+#: scratch with the paired drift estimator and with the pressure anchor rows above T_min(P) only.
+_VARIANTS = {
+    "ptc": Variant(
+        functional=_FUNCTIONAL,
+        mobility=_MOBILITY,
+        checkpoint=Checkpoint(md5="f6f267bf8462f422ffcdde4538f84b5c"),  # seed 2, the last of 30 epochs
+        defaults={
+            "estimator": "pair",
+            "training": {
+                **_TRAINING,
+                # the paired term's root-mean-square gradient norm at initialisation equals the
+                # weak-form term's at weight 1
+                "lambda_dyn": 1.015,
+                # the continuum rule at w = 25 with five nodes, which this model was trained with;
+                # the stencil's own value is 1.9778
+                "pair_c": 200 / 101,
+                # L_P reads the equation-of-state rows at T > anchor_rules.T_min_by_pressure only
+                "tables": {**_TRAINING["tables"], "pressure_T_gate": True},
+            },
+        },
+    ),
+}
+
+
 SYSTEM = System(
     name="hhe",
     n_species=2,
@@ -41,33 +186,8 @@ SYSTEM = System(
     table_keys={"rho": ("rho_H", "rho_He"), "x": "x_He", "x_channel": 1},
     paths=Paths(system="hhe"),  # raw root: AIPF_RAW_HHE, AIPF_RAW or [paths.raw] in aipf.toml
     checkpoint=Checkpoint(md5="ab44d9883f2a3dd27e43cd1c783907a9"),  # the best-validation epoch
-    # mk, minus m_table (the build opens no file); ideal_form, u_form and f_exc_form are not saved and take the
-    # values the saved model was built with.
-    functional=Functional(
-        form="nonlocal_kernel", local="mlp", kernel="radial_mlp",
-        kwargs=dict(
-            grid=(16, 16, 64), R_cut=4.5, rho_ref=(0.35, 0.33),
-            h_u=16, h_g=32, h_w=16, h_m=16,
-            fexc_T_ref=8000.0, T_ref=10000.0, rho_eps=1e-5,
-            activation="gelu", g_form="mlp",
-            enable_TlnT=True, enable_T2=False, tbasis_ortho=True,
-            gauge_fix=False, disable_u=False, disable_g=False,
-            u_form="mlp", f_exc_form="split", ideal_form="gas",  # not saved
-            h_g_hat=16, h_g_tilde=16,  # not saved; mandatory with TlnT
-            tbasis_ortho_window=(_K_B * 9000.0, _K_B * 12000.0),  # 9000-12000 K as an energy
-            tbasis_ortho_points=13,
-            kernel_n_quad=512, kernel_n_k_table=513, kernel_k_table_max=8.0,  # read off the kernel buffers
-            local_input_scale=False,  # no mk["fexc_input_scale"]: the nets read raw rho
-            nyquist_mask=True,  # grad and div zero the Nyquist wavenumber (the odd-order masks)
-        ),
-    ),
-    # mk["m_form"] / mk["m_T_form"]; the prefactor is the saved model's, NOT the constructor default.
-    mobility=Mobility(
-        form="mlp_scaled", T_form="none",
-        kwargs=dict(arrhenius_shared_Ea=False,
-                    mobility_prefactor="partial_density",  # the sqrt(rho) sandwich
-                    mobility_input_ref=None),  # no mk["m_input_scale"]: the net reads raw rho
-    ),
+    functional=_FUNCTIONAL,
+    mobility=_MOBILITY,
     preparation=PreparationRules(
         ramp_offset=2000.0,  # K above the target; the cube runs only
     ),
@@ -75,6 +195,7 @@ SYSTEM = System(
     # semi-implicit operator at the largest-norm cell.
     noise=Noise(mode="gaussian", m_stab="max"),
     trust_domain=_TRUST,
+    variants=_VARIANTS,  # ptc, the paired-estimator model
     anchor_rules=AnchorRules(
         T_min_by_pressure={200: 6100, 400: 7800, 600: 8800, 800: 8973},  # hparams["anchor_T_min_K"]; T > T_min
         # Kernel-shape floor, NOT the cut above; inclusive.
@@ -257,90 +378,6 @@ SYSTEM = System(
             },
         },
         # -- aipf.train.fit's own vocabulary for the loader and the anchors
-        "training": {
-            "source_root": {"tier": "raw", "path": "fields"},  # <raw>/fields/...
-            # the bundled sample, data/hhe/sample: one run per source, cut to one training window
-            # and the modes with max |n_i| <= 2, beside the tables the anchors read. `aipf train --source
-            # sample` trains on it with no raw root; it runs the pipeline and carries no physics.
-            # Roots are relative to data/hhe/sample.
-            "sample": {
-                "cube_200": {"root": "modes/modes_200GPa", "pattern": "cube_x0.05_T02000",
-                             "grid": (24, 24, 24)},
-                "cube_400": {"root": "modes/modes_400GPa", "pattern": "cube_x0.05_T03000",
-                             "grid": (24, 24, 24)},
-                "cube_600": {"root": "modes/modes_600GPa", "pattern": "cube_x0.05_T03000",
-                             "grid": (24, 24, 24)},
-                "cube_800": {"root": "modes/modes_800GPa", "pattern": "cube_x0.05_T02000",
-                             "grid": (24, 24, 24)},
-                "slab_800": {"root": "modes/modes_800GPa", "pattern": "slab_xl0.00_xr0.90_T02000",
-                             "grid": (16, 16, 64)},
-            },
-            "half_width": 25,      # frames
-            "n_states": 5,
-            "stride": 10,          # frames between window centres
-            "savgol_window": None,  # the weak estimator reads no taps
-            "savgol_poly": None,
-            "run_weighting": "inverse_band_power",
-            "run_weight_probe_every": 100,  # 10 * stride
-            "val_split": "random",
-            "val_fraction": 0.1,
-            "split_seed": 316,
-            "val_labels": ((0.1, 0.9),),  # inert under a random split
-            "batch_size": 16,
-            "num_workers": 0,  # throughput only
-            "pin_memory": False,
-            "drop_last": False,  # DataLoader default
-            "order": "shuffled",
-            "lambda_dyn": 1.0,  # the drift weight, not saved: 1
-            "bulk_residual": "relative_inverse",
-            "eta_min": 1e-6,  # hparams["eta_min"]
-            "grad_clip": 1.0,  # the Trainer's
-            # The two hinge penalties draw from one stream seeded here.
-            "penalty_seed": 2,
-            "conv_T_measure": "log_uniform",  # T ~ 1/T on trust_domain.T_range
-            "gamma_paths": {
-                "eos_csvs": dict(_EOS_MANIFOLDS),  # hparams["eos_csvs"]; order = manifold index
-                "eos_columns": dict(_EOS_COLUMNS),
-                "x_grid": (0.11, 0.89, 0.02),  # x_lo, x_hi, h
-                "poly_degree": 4,
-                "T_measure": "uniform",
-                "q_floor": 1e-6,
-            },
-            # AnchorTables.load(**tables): relative paths keyed by pressure, published model order.
-            "tables": {
-                "key": "pressure",  # one fdt_<P>GPa file per pressure
-                # H0 at k = 0 through the kernel's own k path
-                "w0": {"route": "evaluator"},
-                "m_table": {
-                    800.0: "fields/fdt_800GPa/M_table.npz",
-                    200.0: "fields/fdt_200GPa/M_table.npz",
-                    400.0: "fields/fdt_400GPa/M_table.npz",
-                    600.0: "fields/fdt_600GPa/M_table.npz",
-                },
-                "s_table": {
-                    800.0: "fields/fdt_800GPa/S_table.npz",
-                    200.0: "fields/fdt_200GPa/S_table.npz",
-                    400.0: "fields/fdt_400GPa/S_table.npz",
-                    600.0: "fields/fdt_600GPa/S_table.npz",
-                },
-                "eos_csvs": dict(_EOS_MANIFOLDS),  # the diagnosis's four manifolds
-                "pressure_unit": _GPA_IN_MODEL_PRESSURE,
-                "eos_columns": dict(_EOS_COLUMNS),
-                "row_weight": None,  # every row the same
-                "pressure_floor": None,  # the pure relative form
-                "columns": {  # np.load(...).files of the tables above
-                    "phase": "single_phase",
-                    "temperature": "T_K",
-                    "densities": ("rho_H", "rho_He"),
-                    "composition": "x_He",
-                    "mobility": "M_kappa0",
-                    "shells": "k_shells",
-                    "structure": "S_k",
-                    "bulk_target": "Scc0",
-                    "bulk_sigma": "sigma_OZ",
-                    "bulk_ok": "oz_ok",
-                },
-            },
-        },
+        "training": _TRAINING,
     },
 )
