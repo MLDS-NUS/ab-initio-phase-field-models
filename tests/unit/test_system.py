@@ -752,4 +752,4 @@ def test_the_production_declaration_is_what_load_returns():
     from aipf.system import load
     lj = load("lj")
     assert lj.functional.form == "nonlocal_kernel" and set(lj.variants) == {"fh", "landau"}
-    assert set(load("hhe").variants) == {"ptc"} and load("feb").variants == {}
+    assert set(load("hhe").variants) == {"ptc", "paper"} and load("feb").variants == {}

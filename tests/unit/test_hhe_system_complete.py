@@ -4,7 +4,8 @@ Two kinds of test live here and the split is deliberate.
 
 The DECLARATION tests pin what ``experiments/hhe/system.py`` now says: the
 kernel-shape temperature floor, the engine settings per campaign, the batch
-shape, the field trees, and the published model's own model and training knobs. They
+shape, the field trees, and the published model's own model and training knobs (its training
+estimator and block are the variant ``paper``'s; the default trains with the paired estimator). They
 are change detectors in the sense ``test_system_constants.py`` already uses --
 they are not an independent source for any value, because the provenance
 lives beside each constant with the file and line that settles it.
@@ -514,9 +515,12 @@ def test_the_estimator_the_published_model_selected_is_declared():
     """The config's selector, not the function's name.
 
     `estimator: weak` chooses `weak_target`, which is that module's default;
-    the two strings are the same choice seen from the two sides.
+    the two strings are the same choice seen from the two sides. The
+    published model's selector is the variant paper's; the default trains
+    with the paired estimator.
     """
-    assert load("hhe").defaults["estimator"] == "weak"
+    assert load("hhe").variant("paper").defaults["estimator"] == "weak"
+    assert load("hhe").defaults["estimator"] == "pair"
 
 
 # --------------------------------------------------------------------------
@@ -572,7 +576,8 @@ _NOT_IN_CHECKPOINT = {
     "kernel_form": "this package's vocabulary",
     "T_basis": "the consequence of enable_TlnT and enable_T2, checked below",
     "max_epochs": "the trainer's stop, in the config and not in the hparams",
-    "estimator": "a dataset knob, in the config and not in the hparams",
+    "estimator": "a dataset knob, in the config and not in the hparams; the "
+                 "default is pair, the published model's (weak) the variant paper's",
     "rho_ref": "a list in the checkpoint, a tuple here; compared below",
     "source_loss_weights": "a mapping; compared below",
     "diagnose": "the diagnosis driver's declared knobs: "
@@ -583,7 +588,9 @@ _NOT_IN_CHECKPOINT = {
                 "the published model's CONFIG carries and its hyper_parameters do "
                 "not -- its LightningModule never saw them, the "
                 "DataModule did. Their provenance is the config file, cited "
-                "line by line where they are declared",
+                "line by line where they are declared; the default adds the "
+                "paired estimator's weight and coefficient and the pressure "
+                "gate, the published model's own block is the variant paper's",
     "rollout": "the rollout drivers' declared knobs: solver, "
                "archive and grids of the published spinodal/slab drivers, run "
                "after training; cited line by line where declared",

@@ -334,7 +334,8 @@ A row is kept when its `phase` column is true and its temperature is above
 `constants["kB"]` are read too. Weights are normalised to mean one, and the shells and the bulk anchor
 take the same ones.
 
-The equation-of-state rows that feed `L_P` are not gated by default. The tables key `pressure_T_gate`
+The equation-of-state rows that feed `L_P` are not gated unless the tables declare it (the H/He
+default does, [The HHe training defaults](#the-hhe-training-defaults)). The tables key `pressure_T_gate`
 (absent: `False`) applies the same strict gate to them, so a row at pressure `P` is used only when
 
 $$
@@ -499,21 +500,25 @@ local net's linear skip `g_net.w2.weight` frozen, so its one group has 15 tensor
 A fresh run is built
 under the model stream of `--seed`, and does not reproduce a published run's own initialisation.
 
-## The HHe `ptc` model
+## The HHe training defaults
 
-The H/He system declares a second model beside the published one, the variant `ptc`
-([system.md](system.md#variant)). It is a model with the published architecture and training
-settings, trained from scratch with the paired estimator
-([The paired estimator](#the-paired-estimator)) and with the temperature gate on the
-equation-of-state rows that feed `L_P` ([Anchor tables](#anchor-tables)). The other settings are the
-published ones: sources and source weights, window (`w = 25`, five nodes, stride 10), anchor rules,
-loss weights, optimiser, schedule and `penalty_seed` 2. The data are not all the same: on the same
-rows, the structure-factor (`S`) targets of the anchor tables it read differ from those the
-published model was fitted to by up to about 8 %, the bulk `S_cc(0)` targets by up to about 3 % and
-the mobility targets by up to about 1 %. The variant replaces `defaults["estimator"]` and three
-values of the training block:
+The H/He system's checkpoint, model and rollout and diagnosis settings are the published model's,
+but `aipf train --system hhe` does not train the way that model was trained. Its training defaults
+use the paired estimator ([The paired estimator](#the-paired-estimator)) and the temperature gate on
+the equation-of-state rows that feed `L_P` ([Anchor tables](#anchor-tables)). New H/He training
+starts from these defaults. Two variants ([system.md](system.md#variant)) sit beside them:
 
-| key | published | `ptc` |
+- `paper`, the published model's own training settings: the weak-form estimator and every pressure
+  row. It declares no checkpoint, since its weights are the system's own checkpoint, and
+  `--variant paper` trains the way the published model was trained, on the checkout's anchor
+  tables (below).
+- `ptc`, a model with the published architecture, trained from scratch with the default settings;
+  its checkpoint is tracked.
+
+The default and `paper` share sources and source weights, window (`w = 25`, five nodes, stride 10),
+anchor rules, loss weights, optimiser, schedule and `penalty_seed` 2. They differ in four values:
+
+| key | `paper` | default and `ptc` |
 |---|---|---|
 | `defaults["estimator"]` | `weak` | `pair` |
 | `lambda_dyn` | `1.0` | `1.015` |
@@ -522,16 +527,26 @@ values of the training block:
 
 With `lambda_dyn = 1.015` the paired term's root-mean-square gradient norm at initialisation equals
 the weak-form term's at weight one. `pair_c = 200 / 101 = 1.9802` is the continuum rule at `w = 25`
-with five nodes, the value the model was trained with; the stencil's own value is 1.9778.
+with five nodes, the value the `ptc` model was trained with; the stencil's own value is 1.9778.
 
-`--variant ptc` selects it in `aipf train`, `aipf diagnose` and `aipf rollout`
-([cli.md](cli.md#--variant)); `--ckpt published` and `--init-from-published` then read its tracked
-checkpoint, `data/hhe/ckpt/published/ptc/final.ckpt`, the weights of training seed 2 after its 30
-epochs:
+Both read the anchor tables the checkout declares. These are not the published model's data: on
+the same rows, their structure-factor (`S`) targets differ from those the published model was
+fitted to by up to about 8 %, the bulk `S_cc(0)` targets by up to about 3 % and the mobility
+targets by up to about 1 %. The `ptc` model was trained on them, and a `--variant paper` run trains
+on them too.
+
+`aipf diagnose` and `aipf rollout` with `--ckpt published` read the published model unless a
+variant is named. `--init-from-published` without `--variant` starts from the published weights and
+trains them with the default settings. `--variant ptc` selects the `ptc` model in `aipf train`,
+`aipf diagnose` and `aipf rollout` ([cli.md](cli.md#--variant)); `--ckpt published` and
+`--init-from-published` then read its tracked checkpoint, `data/hhe/ckpt/published/ptc/final.ckpt`,
+the weights of training seed 2 after its 30 epochs:
 
     aipf diagnose --system hhe --variant ptc --ckpt published --stage kappa
 
-The bundled sample holds one weak window per run and does not train this variant.
+`--variant paper` has no checkpoint, so `--ckpt published` and `--init-from-published` are refused
+under it. The bundled sample holds one paired window per run (105 frames), and so trains the
+default, `ptc` and `paper` alike.
 
 ## Two dimensions
 

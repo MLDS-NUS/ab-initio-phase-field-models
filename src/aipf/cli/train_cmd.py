@@ -362,7 +362,10 @@ def run(args: argparse.Namespace) -> int:
     if args.init_from_published:
         init_from = system.checkpoint
         if init_from is None:
-            print(f"--init-from-{PUBLISHED_DIRNAME}: system {system.name!r} declares no "
+            name = getattr(system, "variant_name", None)
+            whose = (f"variant {name!r} of system {system.name!r}"
+                     if name is not None else f"system {system.name!r}")
+            print(f"--init-from-{PUBLISHED_DIRNAME}: {whose} declares no "
                   f"checkpoint, so there are no weights to start from",
                   file=sys.stderr)
             return 2

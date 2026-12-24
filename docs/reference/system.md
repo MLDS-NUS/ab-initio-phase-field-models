@@ -98,14 +98,14 @@ checked, and `kwargs` carries `grid` and `nyquist_mask`
 A second model of the same system; it shares the system's constants, paths and data declarations.
 `checkpoint` is a `Checkpoint` or `None`; `mobility` is `None` only beside a functional with a
 `factory`; `defaults` replaces top-level keys of the system's `defaults`. A variant's
-name is one directory name: its tracked checkpoint sits at
+name is one directory name: its tracked checkpoint, when it declares one, sits at
 `data/<system>/ckpt/published/<name>/final.ckpt`. The reduced-unit system declares two, `fh` and
-`landau`, the Flory-Huggins and Landau square-gradient baselines. The H/He system declares one,
-`ptc`, a model with the published architecture and training settings, trained from scratch with the
-paired estimator and the temperature gate on the pressure anchor rows. On the same rows, the
-structure-factor (`S`) targets of the anchor tables it read differ from those the published model
-was fitted to by up to about 8 %, the bulk `S_cc(0)` targets by up to about 3 % and the mobility
-targets by up to about 1 % ([training.md](training.md#the-hhe-ptc-model)).
+`landau`, the Flory-Huggins and Landau square-gradient baselines. The H/He system trains by
+default with the paired estimator and the temperature gate on the pressure anchor rows, while its
+checkpoint is the published model, trained without them. It declares two variants: `paper`, the
+published model's own training settings, with no checkpoint of its own, and `ptc`, a model with the
+published architecture trained from scratch with the default settings
+([training.md](training.md#the-hhe-training-defaults)).
 
 ## TrustDomain
 

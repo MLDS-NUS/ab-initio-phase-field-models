@@ -245,7 +245,7 @@ def test_hhe_every_declaration_is_pinned():
             "cube_200": 1.0, "slab_400": 1.0, "cube_400": 1.0,
             "slab_600": 1.0, "cube_600": 1.0,
         },
-        "estimator": "weak", "lambda_M": 0.5, "lambda_S": 0.01,
+        "estimator": "pair", "lambda_M": 0.5, "lambda_S": 0.01,
         "lambda_bulk": 0.01, "lambda_P": 5.0, "lambda_conv": 1.0,
         "lambda_gamma": 1.0, "stat_metric": "rel_frob",
         "conv_penalty": "hinge", "conv_margin": 0.05, "conv_samples": 1024,
@@ -304,7 +304,8 @@ def test_hhe_every_declaration_is_pinned():
             "val_labels": ((0.1, 0.9),),
             "batch_size": 16, "num_workers": 0, "pin_memory": False,
             "drop_last": False, "order": "shuffled",
-            "lambda_dyn": 1.0, "bulk_residual": "relative_inverse",
+            "lambda_dyn": 1.015, "pair_c": 200 / 101,
+            "bulk_residual": "relative_inverse",
             "eta_min": 1e-6, "grad_clip": 1.0,
             # The two hinge penalties' probes.
             "penalty_seed": 2, "conv_T_measure": "log_uniform",
@@ -374,8 +375,20 @@ def test_hhe_every_declaration_is_pinned():
                 },
                 "row_weight": None,
                 "pressure_floor": None,
+                "pressure_T_gate": True,
             },
         },
+    }
+    # The variant paper: the published model's own training settings, the default's but for the
+    # estimator, the drift weight, the paired coefficient and the pressure gate.
+    paper = s.variant("paper").defaults
+    assert paper["estimator"] == "weak"
+    default_training = s.defaults["training"]
+    assert paper["training"] == {
+        **{k: v for k, v in default_training.items() if k != "pair_c"},
+        "lambda_dyn": 1.0,
+        "tables": {k: v for k, v in default_training["tables"].items()
+                   if k != "pressure_T_gate"},
     }
     assert s.defaults["rollout"] == {
         "solver": {"clamp_rho": 1e-3, "state_proj": "domain",

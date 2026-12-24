@@ -578,6 +578,11 @@ class System:
     def _require_checkpoint(self) -> Checkpoint:
         """This system's checkpoint, or a refusal that says whose fault it is."""
         if self.checkpoint is None:
+            if self.variant_name is not None:
+                raise ValueError(
+                    f"variant {self.variant_name!r} of system {self.name!r} declares no "
+                    f"checkpoint; without --variant the system's own is read"
+                )
             raise ValueError(
                 f"system {self.name!r} declares no checkpoint, so there is no "
                 f"file its published numbers can be reproduced from"

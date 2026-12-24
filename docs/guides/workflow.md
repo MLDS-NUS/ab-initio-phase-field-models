@@ -333,7 +333,7 @@ megabytes in all:
 
 - a few mode runs (one per declared source for `feb`; one cube per pressure and one slab for
   `hhe`; one per temperature at four temperatures for `lj`), each cut to its first training window and to the modes with
-  max |n_i| <= 2. The `lj` runs keep the four windows that fill one batch, since its declared loader
+  max |n_i| <= 2. Each `hhe` run holds one window of its default (paired) estimator, 105 frames. The `lj` runs keep the four windows that fill one batch, since its declared loader
   drops a partial batch;
 - for `hhe` and `lj`, the tables their training declarations read, at the same relative paths as
   under the raw root; the `feb` sample is trained with `--anchors none`, the drift term and the kernel

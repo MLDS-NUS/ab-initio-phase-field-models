@@ -2,7 +2,7 @@
  "system": "hhe",
  "purpose": "a sample that lets `aipf train --source sample` run from a clean checkout; a model trained on it carries no physics",
  "rule": {
-  "frames": "the first 2 w + 1 + (windows - 1) stride frames of each run",
+  "frames": "the first frames of each run that hold one window of the declared estimator: 105 for the paired estimator at half_width 25, stride 10",
   "half_width": 25,
   "stride": 10,
   "modes": "max |n_i| <= 2 and n_z >= 0"
@@ -59,66 +59,66 @@
    "path": "modes/modes_200GPa/cube_x0.05_T02000/modes.npz",
    "source": "cube_200",
    "tag": "cube_x0.05_T02000",
-   "frames": 51,
+   "frames": 105,
    "frames_in_source": 1501,
    "modes": 75,
    "modes_in_source": 2945,
    "dropped_keys": [],
    "windows": 1,
-   "bytes": 53966,
-   "md5": "8bc2d430a64ddda4cd36cec542056197"
+   "bytes": 108303,
+   "md5": "7578de0b9a02aeab108ee27ea01b3ad9"
   },
   {
    "path": "modes/modes_400GPa/cube_x0.05_T03000/modes.npz",
    "source": "cube_400",
    "tag": "cube_x0.05_T03000",
-   "frames": 51,
+   "frames": 105,
    "frames_in_source": 1501,
    "modes": 75,
    "modes_in_source": 2205,
    "dropped_keys": [],
    "windows": 1,
-   "bytes": 53974,
-   "md5": "89b9fcf572f87294caedfea244ce7083"
+   "bytes": 108382,
+   "md5": "0a16712c14e95238ba4ec64271d57663"
   },
   {
    "path": "modes/modes_600GPa/cube_x0.05_T03000/modes.npz",
    "source": "cube_600",
    "tag": "cube_x0.05_T03000",
-   "frames": 51,
+   "frames": 105,
    "frames_in_source": 1501,
    "modes": 75,
    "modes_in_source": 1863,
    "dropped_keys": [],
    "windows": 1,
-   "bytes": 54016,
-   "md5": "c797caf525e6425b35d5eae64a04e886"
+   "bytes": 108424,
+   "md5": "32652742ac55abe3f8d93e6ae74981bd"
   },
   {
    "path": "modes/modes_800GPa/cube_x0.05_T02000/modes.npz",
    "source": "cube_800",
    "tag": "cube_x0.05_T02000",
-   "frames": 51,
+   "frames": 105,
    "frames_in_source": 1501,
    "modes": 75,
    "modes_in_source": 1575,
    "dropped_keys": [],
    "windows": 1,
-   "bytes": 53800,
-   "md5": "710d90b6d2f9c6e3d3bc38b5c605e029"
+   "bytes": 108104,
+   "md5": "a0ca745b1258a5dd726d687a390c0b0e"
   },
   {
    "path": "modes/modes_800GPa/slab_xl0.00_xr0.90_T02000/modes.npz",
    "source": "slab_800",
    "tag": "slab_xl0.00_xr0.90_T02000",
-   "frames": 51,
+   "frames": 105,
    "frames_in_source": 2001,
    "modes": 75,
    "modes_in_source": 2627,
    "dropped_keys": [],
    "windows": 1,
-   "bytes": 53460,
-   "md5": "0eed9f340a2f86b8651544d613e7cf4d"
+   "bytes": 107765,
+   "md5": "392b8fee95f1b82f293d66048249b80c"
   },
   {
    "path": "fields/fdt_800GPa/M_table.npz",
@@ -201,5 +201,5 @@
    "md5": "43285b768486a5089143ac3ccec14c02"
   }
  ],
- "total_bytes": 1648939
+ "total_bytes": 1920701
 }

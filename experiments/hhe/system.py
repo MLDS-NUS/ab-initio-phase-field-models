@@ -1,9 +1,12 @@
 """Hydrogen-helium at high pressure.
 
-Every value reproduces the published model, whose tracked checkpoint carries its training
-configuration as ``hyper_parameters`` (``hparams`` below; ``mk`` is ``hparams["model_kwargs"]``).
-The variant ``ptc`` is a model with the published architecture and training settings, trained from
-scratch with the paired drift estimator and the temperature gate on the pressure anchor rows.
+The checkpoint, the model and every rollout and diagnosis value are the published model's, whose
+tracked checkpoint carries its training configuration as ``hyper_parameters`` (``hparams`` below;
+``mk`` is ``hparams["model_kwargs"]``). The training defaults are not: ``aipf train`` trains with the
+paired drift estimator and the temperature gate on the pressure anchor rows. The published model's
+own training settings, the weak-form estimator and no gate, are the variant ``paper``, which declares
+no checkpoint of its own. The variant ``ptc`` is a model with the published architecture, trained
+from scratch with the default training settings; its checkpoint is tracked.
 Energies in eV, lengths in Angstrom, temperatures in K, pressures in GPa.
 """
 
@@ -64,13 +67,14 @@ _MOBILITY = Mobility(
 )
 
 
-# aipf.train.fit's own vocabulary for the loader and the anchors, the published model's.
+# aipf.train.fit's own vocabulary for the loader and the anchors, the published model's; the
+# variant ``paper`` trains with it, the default with _PTC_TRAINING below.
 _TRAINING = {
     "source_root": {"tier": "raw", "path": "fields"},  # <raw>/fields/...
-    # the bundled sample, data/hhe/sample: one run per source, cut to one training window
-    # and the modes with max |n_i| <= 2, beside the tables the anchors read. `aipf train --source
-    # sample` trains on it with no raw root; it runs the pipeline and carries no physics.
-    # Roots are relative to data/hhe/sample.
+    # the bundled sample, data/hhe/sample: one run per source, cut to one window of the paired
+    # estimator (105 frames) and the modes with max |n_i| <= 2, beside the tables the anchors
+    # read. `aipf train --source sample` trains on it with no raw root; it runs the pipeline and
+    # carries no physics. Roots are relative to data/hhe/sample.
     "sample": {
         "cube_200": {"root": "modes/modes_200GPa", "pattern": "cube_x0.05_T02000",
                      "grid": (24, 24, 24)},
@@ -86,7 +90,7 @@ _TRAINING = {
     "half_width": 25,      # frames
     "n_states": 5,
     "stride": 10,          # frames between window centres
-    "savgol_window": None,  # the weak estimator reads no taps
+    "savgol_window": None,  # the weak and paired estimators read no taps
     "savgol_poly": None,
     "run_weighting": "inverse_band_power",
     "run_weight_probe_every": 100,  # 10 * stride
@@ -152,27 +156,37 @@ _TRAINING = {
 }
 
 
-#: ``ptc``: the published architecture and training settings, the seed included, trained from
-#: scratch with the paired drift estimator and with the pressure anchor rows above T_min(P) only.
+# The default training settings: the published model's, with the paired drift estimator and with
+# the pressure anchor rows above T_min(P) only.
+_PTC_TRAINING = {
+    **_TRAINING,
+    # the paired term's root-mean-square gradient norm at initialisation equals the weak-form
+    # term's at weight 1
+    "lambda_dyn": 1.015,
+    # the continuum rule at w = 25 with five nodes, which the ptc checkpoint was trained with; the
+    # stencil's own value is 1.9778
+    "pair_c": 200 / 101,
+    # L_P reads the equation-of-state rows at T > anchor_rules.T_min_by_pressure only
+    "tables": {**_TRAINING["tables"], "pressure_T_gate": True},
+}
+
+
 _VARIANTS = {
+    #: ``ptc``: the published architecture and the default training settings, the seed included,
+    #: trained from scratch.
     "ptc": Variant(
         functional=_FUNCTIONAL,
         mobility=_MOBILITY,
         checkpoint=Checkpoint(md5="f6f267bf8462f422ffcdde4538f84b5c"),  # seed 2, the last of 30 epochs
-        defaults={
-            "estimator": "pair",
-            "training": {
-                **_TRAINING,
-                # the paired term's root-mean-square gradient norm at initialisation equals the
-                # weak-form term's at weight 1
-                "lambda_dyn": 1.015,
-                # the continuum rule at w = 25 with five nodes, which this model was trained with;
-                # the stencil's own value is 1.9778
-                "pair_c": 200 / 101,
-                # L_P reads the equation-of-state rows at T > anchor_rules.T_min_by_pressure only
-                "tables": {**_TRAINING["tables"], "pressure_T_gate": True},
-            },
-        },
+        defaults={"estimator": "pair", "training": _PTC_TRAINING},
+    ),
+    #: ``paper``: the published model's own training settings, the weak-form estimator and every
+    #: pressure anchor row; its weights are the default checkpoint, so it declares none.
+    "paper": Variant(
+        functional=_FUNCTIONAL,
+        mobility=_MOBILITY,
+        checkpoint=None,
+        defaults={"estimator": "weak", "training": _TRAINING},
     ),
 }
 
@@ -195,7 +209,7 @@ SYSTEM = System(
     # semi-implicit operator at the largest-norm cell.
     noise=Noise(mode="gaussian", m_stab="max"),
     trust_domain=_TRUST,
-    variants=_VARIANTS,  # ptc, the paired-estimator model
+    variants=_VARIANTS,  # ptc, the paired-estimator model; paper, the published training settings
     anchor_rules=AnchorRules(
         T_min_by_pressure={200: 6100, 400: 7800, 600: 8800, 800: 8973},  # hparams["anchor_T_min_K"]; T > T_min
         # Kernel-shape floor, NOT the cut above; inclusive.
@@ -329,7 +343,7 @@ SYSTEM = System(
             "slab_400": 1.0, "cube_400": 1.0,
             "slab_600": 1.0, "cube_600": 1.0,
         },
-        "estimator": "weak",
+        "estimator": "pair",  # the published model's is weak: the variant paper
         "lambda_M": 0.5,
         "lambda_S": 0.01,
         "lambda_bulk": 0.01,
@@ -377,7 +391,8 @@ SYSTEM = System(
                 "close_after": 2,
             },
         },
-        # -- aipf.train.fit's own vocabulary for the loader and the anchors
-        "training": _TRAINING,
+        # -- aipf.train.fit's own vocabulary for the loader and the anchors; the published model's
+        # is _TRAINING, the variant paper
+        "training": _PTC_TRAINING,
     },
 )

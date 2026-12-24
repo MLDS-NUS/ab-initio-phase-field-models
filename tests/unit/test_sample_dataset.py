@@ -68,7 +68,8 @@ def test_the_declaration_names_the_sources_the_manifest_lists(name):
 
 @pytest.mark.parametrize("name", SYSTEMS)
 def test_each_run_holds_the_windows_its_manifest_says(name):
-    """One window, unless the declared loader drops a partial batch the runs would not fill."""
+    """One window of the declared estimator, unless the declared loader drops a partial batch the runs
+    would not fill."""
     from aipf.train.fit import _window_from_system
     system = load(name)
     training = system.defaults["training"]
@@ -83,11 +84,15 @@ def test_each_run_holds_the_windows_its_manifest_says(name):
             assert n == math.ceil(training["batch_size"] / len(runs)), entry["path"]
         with np.load(paths.sample_dir(name) / entry["path"]) as z:
             frames = z["rho_k"].shape[0]
-            assert frames == entry["frames"] == 2 * w + 1 + (n - 1) * stride
+            assert frames == entry["frames"]
             assert z["box"].shape[0] == frames if z["box"].ndim == 2 else z["box"].shape == (3,)
             if "timesteps" in z.files:
                 assert z["timesteps"].shape == (frames,)
         assert len(window.centres(frames)) == n, entry["path"]
+        if window.estimator == "pair":  # the last window ends at the last frame
+            assert window.window_bounds(window.centres(frames)[-1])[1] == frames, entry["path"]
+        else:
+            assert frames == 2 * w + 1 + (n - 1) * stride, entry["path"]
 
 
 @pytest.mark.parametrize("name", SYSTEMS)

@@ -110,6 +110,12 @@ exercise the pipeline, not to reproduce the published models: it holds a window 
 few runs, so a model trained on it carries no physics. See
 [docs/guides/workflow.md](docs/guides/workflow.md#7-training-on-the-bundled-sample).
 
+H/He trains by default with the paired drift estimator and a temperature gate on the pressure
+anchor rows, not with the settings of its published checkpoint; `--variant paper` gives those.
+`--ckpt published` without `--variant` still reads the published checkpoint, which diagnosis,
+rollouts and the figures use. See
+[docs/reference/training.md](docs/reference/training.md#the-hhe-training-defaults).
+
 ## Reproduce the paper figures
 
 Every figure drawn with matplotlib lives in `figures/<fig>/`: `figdata/` holds the arrays it shows
