@@ -9,6 +9,10 @@ data = "data"
 experiments = "experiments"
 # A directory holding one raw-data directory per system, <raw_parent>/<system>. AIPF_RAW. No default.
 # raw_parent = "/path/to/raw"
+# Compiled per-cell kernels, kept between processes. What it holds is loaded and run, so make it a folder
+# only you can write; a folder of another user, or one its group or others can write, is refused with a
+# warning. AIPF_KERNEL_CACHE. No default: each process compiles its own.
+# kernel_cache = "/path/to/kernel-cache"
 
 [paths.raw]
 # Each system's MD archives (trajectories, logs, coarse-grained fields), read only. AIPF_RAW_<SYSTEM>.

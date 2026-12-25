@@ -41,6 +41,7 @@ relative path in `aipf.toml` is relative to the repository root, an empty value 
 | `AIPF_RAW_<SYSTEM>` | `[paths.raw] <system>` | one system's raw root: its MD archives, only read | none: a command that needs it refuses, naming both |
 | `AIPF_RAW` | `[paths] raw_parent` | a directory holding one raw root per system, `<parent>/<system>` | none |
 | `AIPF_EXPERIMENTS` | `[paths] experiments` | the folders `aipf --system NAME` looks in | `<repo>/experiments` |
+| `AIPF_KERNEL_CACHE` | `[paths] kernel_cache` | compiled per-cell kernels, kept between processes; loaded and run, so it must be private to the user: a folder owned by another user, or one its group or others can write, is refused with a warning and not used. Generated Triton source is never kept there (it goes to a private folder of each process; Triton keeps its compiled kernels in `TRITON_CACHE_DIR`) | none: each process compiles its own |
 
 The raw root of system `s` is the first of `AIPF_RAW_S`, `$AIPF_RAW/s`, `[paths.raw] s`,
 `[paths] raw_parent/s`, then the system's own `Paths(raw_default=...)` (none of the shipped systems

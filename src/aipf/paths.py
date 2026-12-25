@@ -11,6 +11,7 @@ data farm              ``AIPF_DATA``             ``[paths] data``             ``
 raw root of a system   ``AIPF_RAW_<SYSTEM>``,    ``[paths.raw] <system>``,    none: refused, naming both
                        ``AIPF_RAW``/<system>     ``[paths] raw_parent``/...
 experiment folders     ``AIPF_EXPERIMENTS``      ``[paths] experiments``      ``<repo>/experiments``
+compiled cell kernels  ``AIPF_KERNEL_CACHE``     ``[paths] kernel_cache``     none: kept per process
 =====================  ========================  ===========================  =========================
 
 Every environment variable, ``AIPF_RAW`` included, wins over every ``aipf.toml`` entry. The raw root (a system's
@@ -133,6 +134,15 @@ def data_root() -> Path:
     """The data farm: ``AIPF_DATA``, else ``[paths] data``, else ``<repo>/data``."""
     found = _lookup("AIPF_DATA", "paths", "data")
     return found if found is not None else repo_root() / _DATA_DIRNAME
+
+
+def kernel_cache() -> Path | None:
+    """Where compiled cell kernels (NVRTC images) are kept between processes: ``AIPF_KERNEL_CACHE``, else
+    ``[paths] kernel_cache``, else ``None`` (each process compiles its own images). Generated Triton source
+    is never kept there: it always goes to a private folder of the process, removed at exit, and Triton
+    keeps its compiled kernels in its own cache. What the folder holds is loaded and run, so it must be
+    writable by its user only."""
+    return _lookup("AIPF_KERNEL_CACHE", "paths", "kernel_cache")
 
 
 def farm(system: str, tier: str) -> Path:
