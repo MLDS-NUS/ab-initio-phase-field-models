@@ -212,6 +212,94 @@ rollout itself is float64.
 `aipf.rollout.fdt.run_one` takes it too, on a float64 copy of the model, and builds its homogeneous
 state and `H(k)` in float64; `hessian_of_k` on its own evaluates in float32 unless told otherwise.
 
+## The faster solver: `rollout_speedup`
+
+`aipf.rollout.rollout_speedup` runs `rollout_imex`'s scheme knob for knob, `v_ext` and `kbt_field` included, with
+the same precision rule, and takes options on how a step is executed. It also steps a batch of independent boxes
+together.
+
+    frames = rollout_speedup(model, rho_hat0, box, T, dt, n_steps, save_every=1, generator=None, info=None,
+                             kB=..., m_stab=..., state_proj=..., ...,       # rollout_imex's knobs
+                             rhs="auto", cell_fn="auto", precision="fp32")
+
+| argument | one box | a batch of `B` boxes |
+|---|---|---|
+| `rho_hat0` | `(1, n, ...)`, as `rollout_imex` | `(B, n, ...)` |
+| `box` | `(3,)` (`(2,)` in two dimensions) | `(3,)` for every row, or `(B, 3)` |
+| `T`, `dt` | numbers | numbers, or `B` values |
+| `generator` | `None` or a `torch.Generator` | `None`, or `B` different generators: a noisy batch needs one per row, and row `b` draws the noise `rollout_imex` draws from `generator[b]` |
+| `v_ext`, `kbt_field` | as `rollout_imex` | one field each, shared by every row |
+| returns | `(n_saved, n, ...)` on the CPU | `(n_saved, B, n, ...)` on the CPU |
+
+Every option runs the same scheme: it changes the speed, and the result at most at round-off
+([What is bit for bit](#what-is-bit-for-bit)). The defaults are chosen per run from the model's structure, the
+dtype and the device type, never from a timing, so the same call makes the same choices on the same kind of GPU.
+
+| option | values | what it does |
+|---|---|---|
+| `rhs` | `"auto"`, `"fused"`, `"model"` | `"fused"` evaluates the drift `div(M grad(mu_loc + W * rho))` itself in one pass, `mu_loc` and `M` once per cell and step; `"model"` calls the model's forward. `"auto"` takes `"fused"` for a `NonlocalKernel` whose `forward`, `mobility` and chemical potential are the class's own (not overridden in a subclass and not replaced on the instance) and that has no forward hook. The fused drift is checked against the forward on the initial state |
+| `cell_fn` | `"auto"`, `"kernel"`, `"model"`, `"compile"`, a callable | the fused pass's per-cell `mu_loc` and `M`: a GPU kernel generated for the model (`"kernel"`), the model's own functions (`"model"`), those under `torch.compile`, or a hook `cell_fn(rho, kBT, T) -> (mu_loc, M or None)`. `"auto"` takes the kernel for a float32 state on CUDA when the model's per-cell work is at most `CELL_KERNEL_MAX_WORK` multiply-adds, else the model's functions. A hook and `"compile"` refuse `v_ext` and `kbt_field` |
+| `precision` | `"fp32"`, `"tf32x3"`, `"fp16"` | the products of the cell kernel: IEEE at the run's dtype (the default); three TF32 products per float32 product, which differ from float32 at round-off; half-precision operands with float32 sums, for noisy ensembles only (refused without noise). The last two need the fused path and the kernel, on CUDA in float32 |
+| `info` | a dict | receives what ran and why (below) |
+
+Advanced options, which no run needs to set:
+
+| option | values | what it does |
+|---|---|---|
+| `graph` | `"auto"`, `True`, `False` | capture each kind of step in a CUDA graph and replay it; `"auto"` does so on CUDA and steps without a graph where the capture fails, `True` raises there |
+| `bound_eig` | `"auto"`, `"batched"`, `"exact"` | how `m_stab="bound"` with `refresh_every` recomputes its bound: on the GPU for every row at once (`"batched"`, which `"auto"` takes), or with `rollout_imex`'s own function row by row (`"exact"`) |
+| `eig_method` | `"auto"`, `"kernel"`, `"torch"`, `"eigvalsh"` | the eigenvalue solve of `"batched"` |
+
+The dtype is not an option: it follows the inputs, as in `rollout_imex` ([Precision](#precision)), and
+`precision="fp64"` is refused with a pointer to `aipf.solve.precision.cast_pair`. Whatever `precision`, TF32 is off
+for the run and the caller's flags are put back afterwards, so they change no bit. `stabiliser_log` is refused.
+`aipf.rollout.SpeedUpSPDE`, the engine behind `rollout_speedup`, takes the same options and runs a batch through
+`.run(rho_hat0, boxes, T, dt, n_steps, save_every=..., generators=...)`.
+
+`info` receives `rhs`; `cell_fn` (`"cell_kernels"`, `"model"`, `"compile"` or `"callable"`, and `None` where `rhs`
+is `"model"`), `cell_work` and `cell_work_max` (what the rule
+read) and `cell_fn_auto` (why `"auto"` took the model's functions); `graph` and `graph_error`; `precision`, `dtype`
+and `tf32_caller` (the caller's TF32 flags); `fields` (the fields given); and `loop_seconds`, the wall time of the
+stepping loop with setup and capture excluded.
+
+The `cell_fn` rule reads only the model's structure, never a timing. Its threshold, 20,000 multiply-adds per cell
+(the local nets forward and back plus the mobility net), was measured on an H200 over 120 synthetic models of 2,
+3 and 6 species (MLPs of width 8-128, 1-4 hidden layers, with and without a mobility net) and the published
+models: below it the kernel was faster, above it the model's matrix products; two models within 3.5% of
+break-even fell on the other side. On another GPU the crossover may move; force a side with `cell_fn`.
+
+On a CUDA device each kind of step is captured once in a CUDA graph and replayed. A model whose per-cell
+functions read a tensor back to the host (`.item()`, `.tolist()`) cannot be captured: its run steps without
+a graph, with the same frames, and `info["graph_error"]` says why.
+
+### What is bit for bit
+
+"Bit for bit" means `torch.equal` on every saved frame; "round-off" means the frames agree to float32 (or
+float64) rounding carried through the steps, which the tests bound by `2e-4` (float32) and `1e-11` (float64) of
+each frame's scale, the `k = 0` mode and the fluctuations measured separately.
+
+| comparison | agreement | why |
+|---|---|---|
+| one box, `rhs="model"`, `state_proj="floor"`, against `rollout_imex`: with and without `v_ext` and `kbt_field`, every `noise_eval` and `m_stab`, refreshed or not, float32 and float64, CPU and CUDA (with the graph) | bit for bit | the same kernels in the same order |
+| the same with `state_proj="domain"` | round-off | the engine projects every cell (a graph cannot skip cells), `rollout_imex` only the cells outside the domain, so the distances to its edges round differently |
+| `rhs="fused"`, with either `cell_fn`, against `rollout_imex` | round-off | the drift's sums run in another order (in the kernel, in registers per cell) |
+| a row of a batch against its one-box run | round-off | the networks' matrix products and the transforms see a larger batch |
+| CUDA graph against no graph; `refresh_every` against chained calls; the caller's TF32 flags on against off | bit for bit | the same operations |
+| `precision="tf32x3"` against `"fp32"` | round-off | three TF32 products per float32 product |
+| `precision="fp16"` against `"fp32"` | not round-off: compare ensemble statistics only | half-precision operands move a trajectory by tens of percent of the fluctuation amplitude |
+
+The local Hessian of the frozen operator, an autograd Hessian, can round its last bit differently on the first
+calls in a process on CUDA; bit-for-bit comparisons warm it up first or share it between the two runs.
+
+### Known limitations
+
+- A pair kernel evaluated by a lattice sum (the published Lennard-Jones model's) has no value at a bare `|k|` and
+  is refused by `rollout_imex`'s frozen operator, and so by `rollout_speedup`.
+- A model whose per-cell functions read a tensor back to the host (a Taylor local energy with
+  `u_variable="difference"` reads its exponents with `.tolist()`) steps without a CUDA graph, which costs most
+  on small boxes.
+- `stabiliser_log` is refused.
+
 ## Outputs
 
 `spinodal_<run>_<det|s<seed>>.npz`: `t_model`, `Phi_model`, `L_model`, `Sk_model`, `t_md`, `Phi_md`,

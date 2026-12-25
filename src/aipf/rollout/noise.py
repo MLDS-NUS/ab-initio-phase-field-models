@@ -34,11 +34,41 @@ def cell_mobilities(model, rho: torch.Tensor, T: torch.Tensor,
     return M.permute(*MATRIX_LAST[ndim]).reshape(-1, n, n)
 
 
+#: Matrices per call when a batched small-matrix solve (eigenvalues, Cholesky factor, inverse) runs over every
+#: cell or every wavevector. On CUDA the batched eigenvalue solver takes about 4 KB of workspace per matrix (a
+#: 480^3 grid in one call would need some 450 GB) and refuses batches of a few million; a solver's result for
+#: a matrix does not depend on the batch (of two or more), so the matrices go in batches of this many.
+MATRIX_BATCH = 1 << 19
+
+
+def in_matrix_batches(fn, cells: torch.Tensor) -> torch.Tensor:
+    """``fn(cells)`` for a batched small-matrix function ``fn`` (one result per matrix of ``cells`` ``(..., n,
+    n)``, leading axes kept): one call on ``cells`` as given when it holds at most :data:`MATRIX_BATCH`
+    matrices, else calls on the flattened matrices in batches of that many, concatenated and given the leading
+    axes of ``cells`` back. A last batch of one joins the one before: a batch of one takes another code path."""
+    n = int(cells.shape[-1])
+    flat = cells.reshape(-1, n, n)
+    m = int(flat.shape[0])
+    if m <= MATRIX_BATCH:
+        return fn(cells)
+    edges = list(range(0, m, MATRIX_BATCH)) + [m]
+    if edges[-1] - edges[-2] == 1:
+        del edges[-2]
+    out = torch.cat([fn(flat[a:b]) for a, b in zip(edges[:-1], edges[1:])])
+    return out.view(*cells.shape[:-2], *out.shape[1:])
+
+
+def largest_eigenvalues(cells: torch.Tensor) -> torch.Tensor:
+    """``torch.linalg.eigvalsh(cells)[..., -1]`` of the symmetric matrices ``cells`` ``(..., n, n)``, in batches
+    of :data:`MATRIX_BATCH` matrices (:func:`in_matrix_batches`)."""
+    return in_matrix_batches(lambda c: torch.linalg.eigvalsh(c)[..., -1], cells)
+
+
 def max_norm_mobility(model, rho: torch.Tensor, T: torch.Tensor,
                       ndim: int = 3) -> torch.Tensor:
     """The one cell's whole ``M`` whose largest eigenvalue is the largest in the field (not an entrywise max)."""
     cells = cell_mobilities(model, rho, T, ndim)
-    lam_max = torch.linalg.eigvalsh(cells)[:, -1]
+    lam_max = largest_eigenvalues(cells)
     return cells[torch.argmax(lam_max)]
 
 
@@ -63,7 +93,7 @@ def zeta_from_w(model, rho_at: torch.Tensor, T: torch.Tensor, amp: float,
     grid = tuple(int(g) for g in rho_at.shape[-ndim:])
     M_cells = cell_mobilities(model, rho_at, T, ndim)
     eye = torch.eye(n, device=M_cells.device, dtype=M_cells.dtype)
-    L_cells = torch.linalg.cholesky(M_cells + 1e-12 * eye)
+    L_cells = in_matrix_batches(lambda c: torch.linalg.cholesky(c + 1e-12 * eye), M_cells)
     L_grid = L_cells.view(*grid, n, n)
     return amp * torch.einsum(_ZETA_EINSUM[ndim], L_grid, w)
 

@@ -32,7 +32,7 @@ from aipf.spectral import (CHANNEL_LAST, CHANNEL_SECOND, SpectralOps,
                            make_ops, model_ndim)
 
 from .noise import (NOISE_EVAL_FRAC, cell_mobilities, check_noise_eval, draw_w,
-                    max_norm_mobility, noise_div_hat, zeta_from_w)
+                    in_matrix_batches, largest_eigenvalues, max_norm_mobility, noise_div_hat, zeta_from_w)
 
 #: How the state projection restores mass: ``"shift"`` writes ``k=0`` back (the published rollouts),
 #: ``"headroom"`` is :func:`aipf.solve.project_state` (never below ``lo``).
@@ -201,7 +201,7 @@ def _floored_eigh(M_bar: torch.Tensor) -> tuple:
 def _whitened_ratios(lam_floored: torch.Tensor, V: torch.Tensor, cells: torch.Tensor) -> torch.Tensor:
     W = (V * lam_floored.rsqrt()) @ V.T
     C = W @ cells.detach().to(device=W.device, dtype=torch.float64) @ W
-    return torch.linalg.eigvalsh(0.5 * (C + C.transpose(-1, -2)))[..., -1]
+    return largest_eigenvalues(0.5 * (C + C.transpose(-1, -2)))
 
 
 def generalised_ratios(M_bar: torch.Tensor, cells: torch.Tensor) -> torch.Tensor:
@@ -288,21 +288,19 @@ def _full_grid(rho_hat0: torch.Tensor, what: str, ndim: int = 3, declared=None) 
     return Gx, Gy, 2 * (Gzr - 1)
 
 
-@contextmanager
-def pointwise_fields(model, rho_hat0: torch.Tensor, kbt_field=None,
-                     v_ext=None, dtype: torch.dtype = torch.float32
-                     ) -> Iterator[Optional[torch.Tensor]]:
-    """Per-cell ``kBT`` (``(Gx, Gy, Gz)``, energy) replaces the pointwise ``mu``'s scalar one, then a static
-    ``v_ext`` (``(n, Gx, Gy, Gz)``, energy) is added to it; full-grid calls only. Yields the ``kBT`` field.
-    Two-dimensional model: ``(Gx, Gy)`` and ``(n, Gx, Gy)``. Both are built in ``dtype``, the run's real
-    dtype."""
-    device, n = rho_hat0.device, int(rho_hat0.shape[1])
+def _check_fields(rho_hat0: torch.Tensor, kbt_field, v_ext, real: torch.dtype, model, device=None) -> tuple:
+    """``(kbt_t, V)``: ``kbt_field`` and ``v_ext`` as tensors in the run's real dtype ``real`` on ``device``
+    (default: the state's; ``None`` where not given), checked as :func:`rollout_imex` checks them: one field
+    ``rho_hat0`` ``(1, n, ...)``, ``kbt_field`` of the grid's shape, finite and positive, ``v_ext`` ``(n, *grid)``.
+    ``model`` gives the number of axes and reads a two-dimensional half spectrum (its declared grid)."""
+    device = rho_hat0.device if device is None else torch.device(device)
+    n = int(rho_hat0.shape[1])
     ndim = model_ndim(model)
     declared = getattr(getattr(model, "ops", None), "grid", None)
     kbt_t = V = None
     if kbt_field is not None:
         grid = _full_grid(rho_hat0, "kbt_field", ndim, declared)
-        kbt_t = torch.as_tensor(kbt_field, dtype=dtype, device=device)
+        kbt_t = torch.as_tensor(kbt_field, dtype=real, device=device)
         if tuple(kbt_t.shape) != grid:
             raise ValueError(f"kbt_field must have shape {grid} (one kBT per cell, no "
                              f"species axis), got {tuple(kbt_t.shape)}")
@@ -311,23 +309,50 @@ def pointwise_fields(model, rho_hat0: torch.Tensor, kbt_field=None,
                              f"min {float(kbt_t.min())}, max {float(kbt_t.max())}")
     if v_ext is not None:
         grid = _full_grid(rho_hat0, "v_ext", ndim, declared)
-        V = torch.as_tensor(v_ext, dtype=dtype, device=device)
+        V = torch.as_tensor(v_ext, dtype=real, device=device)
         if tuple(V.shape) != (n, *grid):
             raise ValueError(f"v_ext must have shape {(n, *grid)} (species on the full "
                              f"grid), got {tuple(V.shape)}")
+    return kbt_t, V
+
+
+@contextmanager
+def pointwise_fields(model, rho_hat0: torch.Tensor, kbt_field=None,
+                     v_ext=None, dtype: torch.dtype = torch.float32, rows: int = 1
+                     ) -> Iterator[Optional[torch.Tensor]]:
+    """Per-cell ``kBT`` (``(Gx, Gy, Gz)``, energy) replaces the pointwise ``mu``'s scalar one, then a static
+    ``v_ext`` (``(n, Gx, Gy, Gz)``, energy) is added to it; full-grid calls only. Yields the ``kBT`` field.
+    Two-dimensional model: ``(Gx, Gy)`` and ``(n, Gx, Gy)``. Both are built in ``dtype``, the run's real
+    dtype. ``rows``: a batch of that many boxes on one grid, every row with the same fields (``rho_hat0``
+    ``(rows, n, ...)``, refused with another batch); a full-grid call is then one of ``rows`` times the cells,
+    and a call of any other size reads neither field."""
+    if isinstance(rows, bool) or not isinstance(rows, numbers.Integral) or int(rows) < 1:
+        raise ValueError(f"rows must be an int >= 1, got {rows!r}")
+    rows = int(rows)
+    if rows > 1 and int(rho_hat0.shape[0]) != rows:
+        raise ValueError(f"pointwise_fields(rows={rows}) tiles the fields over a batch of {rows} boxes; "
+                         f"rho_hat0 has a batch of {int(rho_hat0.shape[0])}")
+    n = int(rho_hat0.shape[1])
+    ndim = model_ndim(model)
+    kbt_t, V = _check_fields(rho_hat0 if rows == 1 else rho_hat0[:1], kbt_field, v_ext, dtype, model)
     f_local = model.f_local
     had_mu = "mu_pointwise" in f_local.__dict__
     mu0 = f_local.mu_pointwise
     if kbt_t is not None:
-        def _mu_kbt(rho, kBT_flat, _mu0=f_local.mu_pointwise, _k=kbt_t.reshape(-1)):
+        k_cells = kbt_t.reshape(-1)
+
+        def _mu_kbt(rho, kBT_flat, _mu0=f_local.mu_pointwise,
+                    _k=k_cells if rows == 1 else k_cells.repeat(rows)):
             if rho.shape[0] == _k.shape[0]:
                 kBT_flat = _k
             return _mu0(rho, kBT_flat)
 
         f_local.mu_pointwise = _mu_kbt
     if V is not None:
+        v_cells = V.permute(*((1, 2, 3, 0) if ndim == 3 else (1, 2, 0))).reshape(-1, n)
+
         def _mu_vext(rho, kBT_flat, _mu0=f_local.mu_pointwise,
-                     _V=V.permute(*((1, 2, 3, 0) if ndim == 3 else (1, 2, 0))).reshape(-1, n)):
+                     _V=v_cells if rows == 1 else v_cells.repeat(rows, 1)):
             mu = _mu0(rho, kBT_flat)
             if rho.shape[0] == _V.shape[0]:
                 mu = mu + _V
@@ -418,9 +443,10 @@ def _identity(n: int, device, real: torch.dtype) -> torch.Tensor:
 
 
 def _inverse(A: torch.Tensor) -> torch.Tensor:
-    """Closed-form inverse of ``(..., 2, 2)``; ``torch.linalg.inv`` for any other size."""
+    """Closed-form inverse of ``(..., 2, 2)``; ``torch.linalg.inv`` for any other size, in batches of
+    :data:`aipf.rollout.noise.MATRIX_BATCH` matrices."""
     if A.shape[-1] != 2:
-        return torch.linalg.inv(A)
+        return in_matrix_batches(torch.linalg.inv, A)
     a, b = A[..., 0, 0], A[..., 0, 1]
     c, d = A[..., 1, 0], A[..., 1, 1]
     det = a * d - b * c

@@ -551,3 +551,69 @@ def test_a_float32_bound_run_freezes_a_float32_m_s(monkeypatch):
     ref = bound_ratio(m, h, T)
     assert torch.equal(seen[0], ref["M_s"])
     assert torch.equal(seen[0], (ref["r_used"] * ref["M_bar"].double()).float())
+
+
+# -- the per-cell eigenvalue solves run in batches ------------------------------------------------------------
+
+def _spd_cells(m, dtype, device="cpu", n=2):
+    g = torch.Generator(device=device).manual_seed(0)
+    a = torch.randn((m, n, n), generator=g, device=device, dtype=dtype)
+    return a @ a.transpose(-1, -2) + 0.1 * torch.eye(n, device=device, dtype=dtype)
+
+
+@pytest.mark.parametrize("m", [9, 12, 13])
+def test_largest_eigenvalues_in_batches_are_the_whole_call_and_a_last_single_matrix_joins_the_batch_before(
+        monkeypatch, m):
+    from aipf.rollout import noise
+    calls = []
+    real = torch.linalg.eigvalsh
+
+    def counted(x):
+        calls.append(int(x.shape[0]))
+        return real(x)
+    cells = _spd_cells(m, torch.float64).view(1, m, 2, 2)
+    whole = real(cells)[..., -1]
+    monkeypatch.setattr(noise, "MATRIX_BATCH", 4)
+    monkeypatch.setattr(torch.linalg, "eigvalsh", counted)
+    got = noise.largest_eigenvalues(cells)
+    assert got.shape == (1, m) and torch.equal(got, whole)
+    assert 1 not in calls and sum(calls) == m
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_largest_eigenvalues_in_batches_are_the_whole_batched_call_bit_for_bit_on_cuda(monkeypatch, dtype):
+    # the whole call needs about 4 KB of workspace per matrix on CUDA; the batches give its numbers
+    from aipf.rollout import noise
+    cells = _spd_cells(1 << 18, dtype, "cuda")
+    whole = torch.linalg.eigvalsh(cells)[..., -1]
+    monkeypatch.setattr(noise, "MATRIX_BATCH", 1 << 15)
+    assert torch.equal(noise.largest_eigenvalues(cells), whole)
+
+
+@pytest.mark.parametrize("m", [9, 12, 13])
+def test_the_noise_factor_and_the_operator_inverse_in_batches_are_the_whole_call(monkeypatch, m):
+    # three species: the inverse of a 2 x 2 operator is in closed form, other sizes take the batched solver
+    from aipf.rollout import imex, noise
+    cells = _spd_cells(m, torch.float64, n=3).view(1, m, 3, 3)
+    eye = torch.eye(3, dtype=torch.float64)
+    L_whole = torch.linalg.cholesky(cells + 1e-12 * eye)
+    inv_whole = torch.linalg.inv(cells)
+    monkeypatch.setattr(noise, "MATRIX_BATCH", 4)
+    L = noise.in_matrix_batches(lambda c: torch.linalg.cholesky(c + 1e-12 * eye), cells)
+    inv = imex._inverse(cells)
+    assert L.shape == cells.shape and torch.equal(L, L_whole)
+    assert inv.shape == cells.shape and torch.equal(inv, inv_whole)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("n", [2, 3])
+def test_cholesky_and_inverse_in_batches_are_the_whole_batched_call_bit_for_bit_on_cuda(monkeypatch, dtype, n):
+    from aipf.rollout import noise
+    cells = _spd_cells(1 << 18, dtype, "cuda", n=n)
+    L_whole = torch.linalg.cholesky(cells)
+    inv_whole = torch.linalg.inv(cells)
+    monkeypatch.setattr(noise, "MATRIX_BATCH", 1 << 15)
+    assert torch.equal(noise.in_matrix_batches(torch.linalg.cholesky, cells), L_whole)
+    assert torch.equal(noise.in_matrix_batches(torch.linalg.inv, cells), inv_whole)
