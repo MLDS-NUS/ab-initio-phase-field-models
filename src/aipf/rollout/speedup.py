@@ -42,9 +42,35 @@ dimensions (``depth``). What changes is only how a step is executed:
   capture could leave the generators and the memory pool in capture mode (``graph=True`` then raises). The
   sync debug mode does not flag every wait (an explicit ``torch.cuda.synchronize()``, for one, passes it); such
   a step is found only when the capture itself fails, so run a model that makes one with ``graph=False``.
-  ``info["loop_seconds"]`` is the wall time of the stepping loop (setup and capture excluded). A run makes the
+  ``info["loop_seconds"]`` is the wall time of the stepping loop (setup and capture excluded; for a box split
+  over GPUs or chunked, rank 0's slab loop, which has no warm-up step and so includes the first step's one-time
+  costs; for a batch split by rows, the slowest rank's). A run makes the
   state's device the current one, so that streams, capture, the default generator and the Triton kernel act
   on it.
+* **Several GPUs.** ``n_gpus`` (default 1: one GPU, exactly the run above). With ``n_gpus > 1`` one box is
+  split into slabs, one per GPU, with the same fused step, transforms over the whole box and the noise each
+  slab would draw on one GPU, so the result is the one-GPU run's up to round-off; a batch of boxes is spread
+  over the GPUs as blocks of rows instead, each block's rows what one GPU gives for that block (at round-off: a
+  worker process is fresh, and on CUDA the engine's last bits can depend on what ran before in a process).
+  The call starts one worker process per GPU of this node and returns the frames as above; inside a
+  ``torchrun`` launch it uses that launch's processes (``n_gpus`` must be their number) and rank 0 returns
+  the frames, the others ``None``. The model is sent to the workers with :func:`torch.save`, so it must
+  pickle (a class importable by module path). A split box refuses ``rhs="model"``, ``graph=True`` and the
+  batched bound refresh.
+* **Chunks.** ``cell_chunk="auto"`` (the default) leaves a box whole where it fits in the GPU's memory and
+  otherwise evaluates its per-cell functions in chunks of whole ``x`` planes, which lets larger grids run (on
+  one GPU through the slab loop in this process). The choice is :func:`auto_cell_chunk`'s: an estimate of the
+  unchunked run's peak memory from the grid, the batch, the species and the model's structure, against
+  :data:`AUTO_CHUNK_MEMORY_SHARE` of the GPU's total memory (never what is free at the time), so the same call
+  chunks the same way on the same kind of GPU. An int sets the chunk (the largest number of cells per
+  evaluation, rounded down to whole ``x`` planes and at least one plane), ``None`` never chunks; a batch of several boxes is never chunked. Chunks of 2^20 cells changed no bit of the slab loop
+  (measured on an H200: two published models, the cell kernels and the models' own functions, one GPU and
+  two, five steps), nor did single planes with the cell kernels (one of the two models); with the models'
+  own functions single planes of 256 cells changed the last bits (the networks' matrix products then see
+  fewer rows), as any chunk can on the CPU. On one GPU, though, a chunked box runs the slab loop instead of
+  the engine, which agrees with the engine at float32 round-off (at most 2.8e-7 relative over those five
+  steps). ``info["cell_chunk"]`` is the chunk used and ``info["cell_chunk_why"]`` why, with the estimate
+  (``memory_estimate``) and the GPU's ``memory_total``.
 
 The per-cell function of the fused path is a hook, ``cell_fn(rho, kBT, T) -> (mu_loc, M_or_None)``: ``rho``
 ``(B, n, *grid)`` real, channel second, contiguous; ``kBT`` and ``T`` ``(B,)``; ``mu_loc`` what
@@ -121,7 +147,12 @@ rounded add; only the forward of the initial check runs under ``pointwise_fields
 the model's structure only, so it chooses as without the fields, and ``precision``'s kernels take them too
 (their comparison with the model's functions is made at the per-cell ``kBT``). A per-cell hook (a callable
 ``cell_fn``, or ``"compile"``) is handed one ``kBT`` per row and refuses both fields. ``info["fields"]`` names
-the fields given.
+the fields given. With ``n_gpus > 1`` the fields are checked in the calling process, before any worker starts,
+and kept whole on the CPU: a box split into slabs hands each slab's per-cell function its cells of the fields in
+the same way and scales its slab of the noise draw, and each GPU moves only its slab to its memory, so the
+field's mean ``kBT`` is there the sum of every slab's float64 sum, which agrees with the one-GPU mean at float64
+round-off; a block of rows reads them as one GPU does. A chunked box on one GPU checks them on the state's device
+and hands each run of planes its cells of them, in the same way.
 
 Not supported, and refused by name: ``stabiliser_log``."""
 from __future__ import annotations
@@ -149,7 +180,9 @@ from . import imex as _imex
 from .noise import NOISE_EVAL_FRAC, check_noise_eval
 
 __all__ = ["SpeedUpSPDE", "FusedDrift", "rollout_speedup", "RHS_MODES", "BOUND_EIG_MODES", "CELL_FN_MODES", "EIG_METHODS",
-           "CELL_KERNEL_MAX_WORK", "cell_work", "largest_eigenvalue", "jacobi_largest", "PRECISION_MODES"]
+           "CELL_KERNEL_MAX_WORK", "cell_work", "largest_eigenvalue", "jacobi_largest", "CELL_CHUNK_MODES",
+           "AUTO_CHUNK_MEMORY_SHARE", "AUTO_CELL_CHUNK", "RUN_BYTES_PER_CELL", "auto_cell_chunk",
+           "PRECISION_MODES"]
 
 _LOG = logging.getLogger(__name__)
 
@@ -607,6 +640,133 @@ def cell_fn_rule(model) -> dict:
     return {"cell_work": cell_work(model), "cell_work_max": CELL_KERNEL_MAX_WORK}
 
 
+#: ``cell_chunk`` as a word: ``"auto"`` (the default, :func:`auto_cell_chunk`); otherwise an int (the largest
+#: number of cells per evaluation, in whole ``x`` planes, at least one) or ``None`` (never chunked).
+CELL_CHUNK_MODES = ("auto",)
+
+#: Peak bytes per cell of one process's unchunked run in float32 (twice that in float64), ``a + b n + c n^2 +
+#: d K`` for ``n`` species and ``K`` the activations the model's largest local net keeps for its reverse pass
+#: (:func:`cell_activations`): ``"engine"`` for the one-GPU engine (per box of its batch), ``"slab"`` for one
+#: GPU's slab of a box split over several. Fitted to the peak PyTorch's allocator reported on an H200 (fp32,
+#: 192^3 cells, one box, noise on, the model's own per-cell functions) over ten synthetic models of 1-6
+#: species with nets of width 16-128 (every one within 1.5%); the two published two-species models measured
+#: 1% and 11% below it. The cell kernels take less on a split box (one published model: 688 bytes per cell
+#: against the 840 of its own functions), so the estimate is an upper bound there.
+RUN_BYTES_PER_CELL = {"engine": (51, 49, 34, 10), "slab": (29, 39, 25, 10)}
+
+#: ``cell_chunk="auto"`` leaves a box unchunked while the estimated peak of one process's run
+#: (:data:`RUN_BYTES_PER_CELL`) is at most this share of the GPU's total memory, and chunks it above. The
+#: share leaves room for what the estimate does not count: the allocator's cached blocks and the CUDA
+#: context. On an H200 the one-GPU engine ran a published model at 496^3 cells (0.75 of the memory by the
+#: estimate) and ran out of memory at 512^3 (0.83).
+AUTO_CHUNK_MEMORY_SHARE = 0.7
+
+#: The largest chunk ``cell_chunk="auto"`` takes (cells per evaluation of the per-cell functions); smaller,
+#: in powers of two, where the activations of a chunk would exceed :data:`AUTO_CHUNK_NET_SHARE` of the memory.
+AUTO_CELL_CHUNK = 2 ** 23
+
+#: The share of the GPU's total memory the activations of one chunk may take (``d K`` bytes per cell of
+#: :data:`RUN_BYTES_PER_CELL`).
+AUTO_CHUNK_NET_SHARE = 1 / 16
+
+
+def cell_activations(model) -> int:
+    """Activations per cell the model's largest local net keeps for its reverse pass (``"kept_max"`` of
+    :func:`aipf.rollout.cell_kernels.cell_work`: the widths of its hidden layers; the model's own functions
+    differentiate one term at a time). For a structure the cell kernels do not read, the output widths of
+    every linear layer of ``model.f_local`` summed (of the model where it has none), which bounds it."""
+    f_local = getattr(model, "f_local", None)
+    try:
+        from aipf.rollout import cell_kernels
+    except ModuleNotFoundError as exc:
+        if exc.name != "aipf.rollout.cell_kernels":
+            raise
+        cell_kernels = None
+    local = None if cell_kernels is None or f_local is None else cell_kernels.describe_f_local(f_local)
+    if local is not None:
+        return cell_kernels.cell_work(local, None)["kept_max"]
+    mod = f_local if isinstance(f_local, torch.nn.Module) else model
+    if not isinstance(mod, torch.nn.Module):
+        return 0
+    return sum(int(m.out_features) for m in mod.modules() if isinstance(m, torch.nn.Linear))
+
+
+def run_bytes_per_cell(where: str, n: int, activations: int, itemsize: int = 4) -> float:
+    """The estimated peak bytes per cell of :data:`RUN_BYTES_PER_CELL` (``where`` ``"engine"`` or ``"slab"``) for
+    ``n`` species, ``activations`` (:func:`cell_activations`) and a state of ``itemsize`` bytes per real."""
+    a, b, c, d = RUN_BYTES_PER_CELL[where]
+    return (a + b * n + c * n * n + d * activations) * itemsize / 4
+
+
+def device_total_memory(devices) -> Optional[int]:
+    """The smallest ``torch.cuda.get_device_properties(d).total_memory`` of ``devices`` (a property of the
+    GPU, not of what is free at the time), ``None`` unless every one is a CUDA device."""
+    devices = [torch.device(d) for d in devices]
+    if not devices or any(d.type != "cuda" for d in devices):
+        return None
+    return min(int(torch.cuda.get_device_properties(d).total_memory) for d in devices)
+
+
+def auto_cell_chunk(model, grid: Sequence[int], n: int, B: int, n_gpus: int, total_memory: Optional[int],
+                    itemsize: int = 4, refusal: Optional[str] = None):
+    """``cell_chunk="auto"``: ``(chunk, record)``, ``chunk`` ``None`` (unchunked) or the cells per evaluation of
+    the per-cell functions, from the grid, the batch, the species, the model's structure
+    (:func:`cell_activations`) and the GPU's total memory only, so that the same call chunks the same way on
+    the same GPU model whatever else runs on it. A box stays unchunked while the estimated peak of one
+    process's unchunked run (:func:`run_bytes_per_cell` times its cells: the whole batch on one GPU, a slab
+    of the box on each of ``n_gpus``, a block of rows of a batch on each) is at most
+    :data:`AUTO_CHUNK_MEMORY_SHARE` of ``total_memory``. Above it one box is chunked, in
+    :data:`AUTO_CELL_CHUNK` cells or fewer (:data:`AUTO_CHUNK_NET_SHARE`); a batch of several boxes is not
+    (its rows run unchunked), nor a run whose options a chunked box does not take (``refusal``, why). Off a
+    CUDA device (``total_memory`` ``None``) nothing is chunked. Chunks bound only the networks' activations: where
+    the chunked run's own estimate (the slab loop's whole-box arrays and one chunk's activations,
+    ``memory_estimate_chunked``) is above the share too, the box is still chunked, with a
+    :class:`RuntimeWarning` and a note in the reason that names an ``n_gpus`` to split it over. ``record`` holds
+    ``cell_chunk``, the reason (``cell_chunk_why``), the estimate in bytes (``memory_estimate``),
+    ``memory_total``, ``memory_share`` and ``cell_activations``."""
+    rec = {"memory_estimate": None, "memory_total": total_memory, "memory_share": AUTO_CHUNK_MEMORY_SHARE}
+    if total_memory is None:
+        return None, {"cell_chunk": None, "cell_chunk_why": "auto: not on CUDA devices, nothing chunked", **rec}
+    K = int(cell_activations(model))
+    rows = -(-int(B) // int(n_gpus))
+    if B == 1 and n_gpus > 1:
+        where, cells = "slab", -(-int(grid[0]) // int(n_gpus)) * math.prod(int(g) for g in grid[1:])
+    else:
+        where, cells = "engine", rows * math.prod(int(g) for g in grid)
+    est = int(cells * run_bytes_per_cell(where, n, K, itemsize))
+    limit = AUTO_CHUNK_MEMORY_SHARE * total_memory
+    rec.update(memory_estimate=est, cell_activations=K)
+    size = (f"the unchunked run's estimate, {est / 1e9:.1f} GB per GPU, is {est / total_memory:.2f} of the "
+            f"GPU's {total_memory / 1e9:.1f} GB")
+    if est <= limit:
+        return None, {"cell_chunk": None, "cell_chunk_why": f"auto: {size}, within {AUTO_CHUNK_MEMORY_SHARE}",
+                      **rec}
+    if B > 1:
+        return None, {"cell_chunk": None, "cell_chunk_why": (
+            f"auto: {size}, above {AUTO_CHUNK_MEMORY_SHARE}, but a batch of boxes is not chunked (each "
+            f"GPU runs its rows whole): run fewer boxes per call, or one box with n_gpus"), **rec}
+    if refusal is not None:
+        return None, {"cell_chunk": None, "cell_chunk_why": (
+            f"auto: {size}, above {AUTO_CHUNK_MEMORY_SHARE}, but this run cannot be chunked: {refusal}"), **rec}
+    chunk = AUTO_CELL_CHUNK
+    per_chunk_cell = RUN_BYTES_PER_CELL[where][3] * max(K, 1) * itemsize / 4
+    while chunk > 1 and chunk * per_chunk_cell > AUTO_CHUNK_NET_SHARE * total_memory:
+        chunk //= 2
+    why = (f"auto: {size}, above {AUTO_CHUNK_MEMORY_SHARE}: the per-cell functions run in chunks of {chunk} "
+           f"cells")
+    # chunks bound the networks' activations only: the slab loop's whole-box arrays stay
+    chunked = int(cells * run_bytes_per_cell("slab", n, 0, itemsize) + min(chunk, cells) * per_chunk_cell)
+    rec["memory_estimate_chunked"] = chunked
+    if chunked > limit:
+        more = max(2, math.ceil(chunked * max(int(n_gpus), 1) / limit))
+        note = (f"; even chunked the run's estimate, {chunked / 1e9:.1f} GB per GPU, is "
+                f"{chunked / total_memory:.2f} of the GPU's memory, above {AUTO_CHUNK_MEMORY_SHARE}, so it may "
+                f"run out of memory: split the box over more GPUs (n_gpus={more} or more)")
+        warnings.warn("cell_chunk='auto'" + note, RuntimeWarning, stacklevel=3)
+        why += note
+    return chunk, {"cell_chunk": chunk, "cell_chunk_why": why, **rec}
+
+
 def auto_cell_kernel(model, clamp_rho):
     """``(kernel, None)``, or ``(None, why)`` where ``cell_fn="auto"`` does not take the cell kernel: no kernel
     for this model's structure (or ``aipf.rollout.cell_kernels`` is not installed), a per-cell work above
@@ -811,8 +971,12 @@ class SpeedUpSPDE:
     Execution options: ``rhs`` (:data:`RHS_MODES`), ``cell_fn`` (:data:`CELL_FN_MODES` or a callable),
     ``precision`` (:data:`PRECISION_MODES`: ``"fp32"``, IEEE products at the inputs' dtype, the default;
     ``"tf32x3"`` round-off level; ``"fp16"`` for noisy ensemble runs only, as it changes single trajectories),
-    ``graph`` (``"auto"``: a CUDA graph on a CUDA device, else none; ``True`` / ``False``) and ``bound_eig``
-    (:data:`BOUND_EIG_MODES`). After :meth:`run`, :attr:`info` records what ran."""
+    ``graph`` (``"auto"``: a CUDA graph on a CUDA device, else none; ``True`` / ``False``), ``bound_eig``
+    (:data:`BOUND_EIG_MODES`), ``n_gpus`` (the GPUs of this node to run on; see the module docstring) and
+    ``cell_chunk`` (``"auto"``: chunk one box only where it would not fit in the GPU's memory whole; an int:
+    the largest number of cells per evaluation of the per-cell functions, rounded down to whole ``x`` planes
+    and at least one plane; ``None``: never). After :meth:`run`, :attr:`info` records
+    what ran."""
 
     def __init__(self, model, *, kB: float, m_stab=UNDECLARED, state_proj=UNDECLARED,
                  state_clamp=UNDECLARED, domain=None, mass_restore=UNDECLARED, clamp_rho=UNDECLARED,
@@ -820,7 +984,24 @@ class SpeedUpSPDE:
                  bound_margin: Optional[float] = None, refresh_every: Optional[int] = None,
                  v_ext=None, kbt_field=None, stabiliser_log=None,
                  rhs: str = "auto", cell_fn="auto", graph="auto", bound_eig: str = "auto",
-                 eig_method: str = "auto", precision: str = "fp32"):
+                 eig_method: str = "auto", n_gpus: int = 1, cell_chunk="auto",
+                 precision: str = "fp32"):
+        # the declared knobs as given: a run on several GPUs builds its engines (or slab physics) from them
+        self._knobs = dict(kB=kB, m_stab=m_stab, state_proj=state_proj, state_clamp=state_clamp, domain=domain,
+                           mass_restore=mass_restore, clamp_rho=clamp_rho, noise=noise, depth=depth,
+                           bound_margin=bound_margin, refresh_every=refresh_every, rhs=rhs, cell_fn=cell_fn,
+                           graph=graph, bound_eig=bound_eig, eig_method=eig_method,
+                           precision=precision)
+        if isinstance(n_gpus, bool) or not isinstance(n_gpus, numbers.Integral) or int(n_gpus) < 1:
+            raise ValueError(f"n_gpus must be an int >= 1, got {n_gpus!r}")
+        self.n_gpus = int(n_gpus)
+        if isinstance(cell_chunk, str):
+            if cell_chunk not in CELL_CHUNK_MODES:
+                raise ValueError(f"cell_chunk must be 'auto', None or an int >= 1, got {cell_chunk!r}")
+        elif cell_chunk is not None and (isinstance(cell_chunk, bool) or not isinstance(cell_chunk, numbers.Integral)
+                                         or int(cell_chunk) < 1):
+            raise ValueError(f"cell_chunk must be 'auto', None or an int >= 1, got {cell_chunk!r}")
+        self.cell_chunk = cell_chunk if cell_chunk is None or isinstance(cell_chunk, str) else int(cell_chunk)
         _imex._require_pair_kernel(model)
         self.hook = _imex._stabilizer_hook(model, m_stab)
         self.bound_margin = _imex._check_bound_margin(m_stab, bound_margin, self.hook)
@@ -1571,11 +1752,36 @@ class SpeedUpSPDE:
 
     # ------------------------------------------------------------------------------------------- run ----
 
+    def _resolve_cell_chunk(self, rho_hat0: torch.Tensor, devices):
+        """``(chunk, record)`` for a run of ``rho_hat0`` on ``devices`` (one per process): ``cell_chunk`` as
+        given, or for ``"auto"`` :func:`auto_cell_chunk` on the grid, the batch, the species, the model and the
+        smallest total memory of ``devices``; ``record`` goes into :attr:`info`."""
+        req = self.cell_chunk
+        if req != "auto":
+            why = "given" if req is not None else "given: None, never chunked"
+            return req, {"cell_chunk": req, "cell_chunk_why": why}
+        B, n = int(rho_hat0.shape[0]), int(rho_hat0.shape[1])
+        half = tuple(int(g) for g in rho_hat0.shape[2:])
+        grid = (*half[:-1], 2 * (half[-1] - 1))           # an even last axis, as the half spectrum's lookups take
+        itemsize = 8 if rho_hat0.dtype in (torch.complex128, torch.float64) else 4
+        total = device_total_memory(devices)
+        refusal = None
+        if total is not None and B == 1:
+            refusal = fused_form_refusal(self.model)
+            if refusal is None:
+                from ._multigpu.launch import slab_options
+                try:
+                    slab_options(self._knobs, self.model)
+                except (NotImplementedError, ValueError) as exc:
+                    refusal = str(exc)
+        return auto_cell_chunk(self.model, grid, n, B, self.n_gpus, total, itemsize, refusal)
+
     @torch.no_grad()
     def run(self, rho_hat0: torch.Tensor, boxes, T, dt, n_steps: int, *, save_every: int = 1,
             generators: Optional[Sequence[Optional[torch.Generator]]] = None) -> torch.Tensor:
-        """Advance every row ``n_steps`` steps; returns ``(n_saved, B, n, ...)`` on the CPU. TF32 is off for the
-        run (:func:`tf32_off`), and the caller's flags are back when it returns or raises."""
+        """Advance every row ``n_steps`` steps; returns ``(n_saved, B, n, ...)`` on the CPU (with ``n_gpus > 1``
+        under torchrun: on rank 0, ``None`` on the others). TF32 is off for the run (:func:`tf32_off`), and the
+        caller's flags are back when it returns or raises."""
         with tf32_off() as caller:
             out = self._run(rho_hat0, boxes, T, dt, n_steps, save_every=save_every, generators=generators)
         self.info["tf32_caller"] = caller
@@ -1591,9 +1797,19 @@ class SpeedUpSPDE:
                              f"{tuple(rho_hat0.shape)}")
         self.real, self.cplx = working_dtypes(model, rho_hat0, "SpeedUpSPDE")
         self.fp64 = self.real == torch.float64
-        # rollout_imex's checks of the fields, on the whole field: one field for every row
+        # rollout_imex's checks of the fields, on the whole field and before any split: one field for every row,
+        # kept on the CPU for a run over several GPUs (each GPU then takes only what it reads)
         self._field_inputs = _imex._check_fields(rho_hat0[:1], self._field_args["kbt_field"],
-                                                 self._field_args["v_ext"], self.real, model)
+                                                 self._field_args["v_ext"], self.real, model,
+                                                 device="cpu" if self.n_gpus > 1 else None)
+        if self.n_gpus > 1:
+            from ._multigpu.launch import run_split
+            return run_split(self, rho_hat0, boxes, T, dt, n_steps, save_every=save_every, generators=generators)
+        chunk = self._resolve_cell_chunk(rho_hat0, [rho_hat0.device])
+        if chunk[0] is not None:
+            from ._multigpu.launch import run_split
+            return run_split(self, rho_hat0, boxes, T, dt, n_steps, save_every=save_every, generators=generators,
+                             chunk=chunk)
         n_steps, save_every = int(n_steps), int(save_every)
         self.source = self._source()
         self.rhs = self._resolve_rhs()
@@ -1645,7 +1861,7 @@ class SpeedUpSPDE:
                                        else "batched" if batched_refresh else None),
                          "dtype": "fp64" if self.fp64 else "fp32", "precision": self.precision,
                          "eig_method": self.eig_method, "graph_error": self._graph_error,
-                         "fields": self._field_names, **self._cell_fn_info}
+                         "fields": self._field_names, **self._cell_fn_info, **chunk[1]}
             traj = [self.state.to("cpu", copy=True)]
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
@@ -1788,7 +2004,7 @@ def _noisy_any(noise) -> bool:
 
 def rollout_speedup(model, rho_hat0: torch.Tensor, box: torch.Tensor, T, dt, n_steps: int, *,
                     save_every: int = 1, generator=None, info: Optional[dict] = None,
-                    **knobs) -> torch.Tensor:
+                    **knobs) -> Optional[torch.Tensor]:
     """``rollout_imex``'s scheme run by :class:`SpeedUpSPDE`, called as :func:`aipf.rollout.imex.rollout_imex`
     is: one field ``rho_hat0`` ``(1, n, ...)`` in a box ``(3,)`` (``(2,)`` in two dimensions) at one ``T`` and
     ``dt`` returns the saved states ``(n_saved, n, ...)`` on the CPU.
@@ -1800,8 +2016,9 @@ def rollout_speedup(model, rho_hat0: torch.Tensor, box: torch.Tensor, T, dt, n_s
     on that row alone at round-off (its per-cell functions and transforms see the whole batch).
 
     ``knobs`` are the engine's keywords: the scheme's, ``v_ext`` and ``kbt_field`` among them (one field each for
-    every row), and the execution options. ``info``, a dict, receives the engine's :attr:`SpeedUpSPDE.info` (what
-    ran and why) after the run."""
+    every row), and the execution options, ``n_gpus`` among them (``n_gpus=2`` splits one box over two GPUs, or a
+    batch into blocks of rows; under ``torchrun`` the ranks other than 0 return ``None``). ``info``, a dict,
+    receives the engine's :attr:`SpeedUpSPDE.info` (what ran and why) after the run."""
     B = int(rho_hat0.shape[0])
     eng = SpeedUpSPDE(model, **knobs)
     if not isinstance(box, torch.Tensor):
@@ -1823,6 +2040,6 @@ def rollout_speedup(model, rho_hat0: torch.Tensor, box: torch.Tensor, T, dt, n_s
     out = eng.run(rho_hat0, box, T, dt, n_steps, save_every=save_every, generators=gens)
     if info is not None:
         info.update(eng.info)
-    if B > 1:
+    if out is None or B > 1:
         return out
     return out[:, 0]

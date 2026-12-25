@@ -161,3 +161,49 @@ def initial_state(grid=(100, 100), n: int = 6, *, seed: int = 0, amp: float = 0.
     rho = bar.view(n, 1, 1) * (1.0 + amp * torch.randn(n, *grid, generator=gen, dtype=torch.float64))
     h = torch.fft.rfftn(rho.unsqueeze(0), dim=(-2, -1)) / math.prod(grid)
     return h.to(dtype)
+
+
+from aipf.rollout._multigpu.distributed_physics import SlabPhysics  # noqa: E402
+from slab_reference import register_slab_physics  # noqa: E402
+
+
+class GradientMobilityToySlab(SlabPhysics):
+    """:class:`GradientMobilityToy` on a slab: its ``mobility`` and ``forward``, operation for operation, every
+    transform the slab's (``self.ops``)."""
+
+    reads_pointwise_fields = True
+
+    def mobility(self, rho, T):
+        model, ops, nd = self.model, self.ops, self.ndim
+        rho = self.guard(rho)
+        cell = (1,) * nd
+        boxes = model.box.to(rho.dtype).view(1, -1).expand(rho.shape[0], -1)
+        th = ops.rfft(rho.sum(1, keepdim=True))
+        gs = [ops.irfft(g)[:, 0] for g in ops.grad_hat(th, *ops.k_axes(boxes))]
+        sq = gs[0] * gs[0]
+        for g in gs[1:]:
+            sq = sq + g * g
+        d = model.d0.to(rho.dtype).view(1, -1, *cell) + model.d1.to(rho.dtype).view(1, -1, *cell) * rho
+        s = d.clamp(min=0.0).sqrt()
+        g = 1.0 - model.loc_a + model.loc_a * torch.exp(-sq / model.loc_q)
+        C = model.coupling.to(rho.dtype).view(1, model.n_species, model.n_species, *cell)
+        return s[:, :, None] * (C * g[:, None, None]) * s[:, None, :]
+
+    def drift(self, rho_hat, rho, M, boxes, T):
+        model, ops, n, nd = self.model, self.ops, self.n, self.ndim
+        N = math.prod(ops.grid)
+        B, grid = rho.shape[0], ops.real_shape
+        kbt = (model.kB * T).to(rho.dtype).view(B, *(1,) * nd).expand(B, *grid).reshape(-1)
+        mu = self.pointwise_mu(rho.permute(*CHANNEL_LAST[nd]).reshape(-1, n), kbt)
+        mu = mu.view(B, *grid, n).permute(*CHANNEL_SECOND[nd])
+        W = model.kernel.w_hat(torch.sqrt(k_squared(ops.k_axes(boxes)))[:, 0])
+        rh = ops.rfft(rho).permute(*CHANNEL_LAST[nd])
+        term = torch.einsum("b...ij,b...j->b...i", W.to(rh.dtype), rh)
+        mu = mu + ops.irfft(term.permute(*CHANNEL_SECOND[nd]))
+        ks = ops.k_axes(boxes)
+        grads = ops.grad_hat(ops.rfft(mu), *ks)
+        J = [torch.einsum(FLUX_EINSUM[nd], M, gr) for gr in ops.irfft_many(grads)]
+        return ops.div_hat(*[j / N for j in ops.rfft_many(J)], *ks)
+
+
+register_slab_physics(GradientMobilityToy, GradientMobilityToySlab)

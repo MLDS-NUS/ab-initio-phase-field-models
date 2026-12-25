@@ -37,7 +37,8 @@ def cell_mobilities(model, rho: torch.Tensor, T: torch.Tensor,
 #: Matrices per call when a batched small-matrix solve (eigenvalues, Cholesky factor, inverse) runs over every
 #: cell or every wavevector. On CUDA the batched eigenvalue solver takes about 4 KB of workspace per matrix (a
 #: 480^3 grid in one call would need some 450 GB) and refuses batches of a few million; a solver's result for
-#: a matrix does not depend on the batch (of two or more), so the matrices go in batches of this many.
+#: a matrix does not depend on the batch (of two or more), so the matrices go in batches of this many, the
+#: batches the multi-GPU run uses.
 MATRIX_BATCH = 1 << 19
 
 

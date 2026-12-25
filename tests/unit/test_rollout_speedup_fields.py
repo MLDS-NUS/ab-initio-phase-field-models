@@ -364,8 +364,10 @@ FUSED_CASES = {"ito": ("ito", False), "kinetic": ("kinetic", False), "determinis
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("name", list(FUSED_CASES))
-def test_fused_rows_of_different_T_with_fields_match_rollout_imex_row_by_row(name, device):
-    """Three rows of different ``T``, a ``kbt_field`` within 30% of ``kB T`` and a ``v_ext``."""
+def test_fused_rows_of_different_T_with_fields_match_rollout_imex_row_by_row(name, device, monkeypatch):
+    """Three rows of different ``T``, a ``kbt_field`` within 30% of ``kB T`` and a ``v_ext``, ``cell_chunk`` left
+    at ``"auto"`` on a GPU taken to be far too small (a batch of boxes is never chunked: it runs whole)."""
+    from aipf.rollout import speedup
     noise_eval, fp64 = FUSED_CASES[name]
     model, rows, box, T, kw, _ = _hhe(grid=GRID)
     if fp64:
@@ -375,11 +377,13 @@ def test_fused_rows_of_different_T_with_fields_match_rollout_imex_row_by_row(nam
     noise = None if noise_eval is None else dict(kw["noise"], noise_eval=noise_eval)
     kw = dict(kw, noise=noise, kbt_field=kbt, v_ext=v)
     Ts = [T, 6200.0, 7800.0]
+    monkeypatch.setattr(speedup, "device_total_memory", lambda devices: 1000)
     eng = SpeedUpSPDE(model, rhs="fused", cell_fn="model", **kw)
+    assert eng.cell_chunk == "auto"
     out = eng.run(torch.cat(rows).to(device), box.view(1, 3).expand(3, 3), Ts, 5e-3, 6, save_every=2,
                   generators=[_gen(30 + b, device) for b in range(3)])
-    assert (eng.info["rhs"], eng.info["cell_fn"]) == ("fused", "model")
-    assert eng.info["graph"] is (device == "cuda")
+    assert (eng.info["rhs"], eng.info["cell_fn"], eng.info["cell_chunk"]) == ("fused", "model", None)
+    assert "batch" in eng.info["cell_chunk_why"] and eng.info["graph"] is (device == "cuda")
     _nothing_installed(model)
     for b in range(3):
         ref = rollout_imex(model, rows[b].to(device), box, Ts[b], 5e-3, 6, save_every=2,
@@ -671,6 +675,7 @@ def test_cuda_graph_on_and_off_with_fields_are_bit_for_bit(rhs):
 
 # -- refusals ---------------------------------------------------------------------------------------------
 
+@pytest.mark.parametrize("n_gpus", [1, 2])
 @pytest.mark.parametrize("fields,match", [
     ({"v_ext": torch.zeros(2, 8, 8, 4)}, "v_ext must have shape"),
     ({"v_ext": torch.zeros(1, 2, 8, 8, 8)}, "v_ext must have shape"),
@@ -681,11 +686,15 @@ def test_cuda_graph_on_and_off_with_fields_are_bit_for_bit(rhs):
     ({"kbt_field": torch.full((8, 8, 8), float("nan"))}, "finite and positive"),
     ({"kbt_field": torch.ones(8, 8, 8), "v_ext": torch.zeros(3, 8, 8, 8)}, "v_ext must have shape"),
 ])
-def test_a_wrong_field_is_refused_with_rollout_imex_message_before_anything_runs(fields, match):
+def test_a_wrong_field_is_refused_with_rollout_imex_message_before_anything_runs(fields, match, n_gpus,
+                                                                                   monkeypatch):
+    from aipf.rollout._multigpu import launch
     model, rows, box, T, kw, _ = _hhe(grid=GRID)
     with pytest.raises(ValueError, match=match):
         rollout_imex(model, rows[0], box, T, 5e-3, 1, **fields, **kw)
-    eng = SpeedUpSPDE(model, **fields, **kw)
+    # a split run raises it in the calling process, before any worker starts
+    monkeypatch.setattr(launch, "run_split", lambda *a, **k: pytest.fail("the split run started"))
+    eng = SpeedUpSPDE(model, n_gpus=n_gpus, **fields, **kw)
     with pytest.raises(ValueError, match=match):
         eng.run(rows[0], box.view(1, 3), [T], [5e-3], 1, generators=[_gen(1, "cpu")])
     _nothing_installed(model)

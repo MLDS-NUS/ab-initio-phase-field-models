@@ -526,11 +526,17 @@ def test_tf32_is_off_during_the_run_and_the_callers_flags_come_back(caller, _cal
     assert _tf32_flags() == before
     on = caller != "highest"
     assert {k: eng.info["tf32_caller"][k] for k in ("matmul", "cudnn")} == {"matmul": on, "cudnn": on}
-    # also where the run raises
+    # also where the run raises, and where a chunked box runs the slab loop in this process
     def failing(rho, kBT, T):
         raise RuntimeError("cell function failed")
     with pytest.raises(RuntimeError, match="cell function failed"):
         SpeedUpSPDE(model, rhs="fused", cell_fn=failing, **kw).run(rows[0], box.view(1, 3), [T], [5e-3], 1)
+    assert _tf32_flags() == before
+    chunked = SpeedUpSPDE(model, cell_fn="model", cell_chunk=100, **kw)
+    chunked.run(rows[0], box.view(1, 3), [T], [5e-3], 1, generators=_gens([3]))
+    assert chunked.info["launch"] == "this process"
+    assert {k: chunked.info["tf32_caller"][k] for k in ("matmul", "cudnn")} == {"matmul": on, "cudnn": on}
+    assert chunked.info["precision"] == "fp32" and chunked.info["dtype"] == "fp32"
     assert _tf32_flags() == before
 
 

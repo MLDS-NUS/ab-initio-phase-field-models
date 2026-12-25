@@ -216,11 +216,11 @@ state and `H(k)` in float64; `hessian_of_k` on its own evaluates in float32 unle
 
 `aipf.rollout.rollout_speedup` runs `rollout_imex`'s scheme knob for knob, `v_ext` and `kbt_field` included, with
 the same precision rule, and takes options on how a step is executed. It also steps a batch of independent boxes
-together.
+together and runs on several GPUs of one node.
 
     frames = rollout_speedup(model, rho_hat0, box, T, dt, n_steps, save_every=1, generator=None, info=None,
                              kB=..., m_stab=..., state_proj=..., ...,       # rollout_imex's knobs
-                             rhs="auto", cell_fn="auto", precision="fp32")
+                             rhs="auto", cell_fn="auto", precision="fp32", n_gpus=1)
 
 | argument | one box | a batch of `B` boxes |
 |---|---|---|
@@ -233,34 +233,44 @@ together.
 
 Every option runs the same scheme: it changes the speed, and the result at most at round-off
 ([What is bit for bit](#what-is-bit-for-bit)). The defaults are chosen per run from the model's structure, the
-dtype and the device type, never from a timing, so the same call makes the same choices on the same kind of GPU.
+dtype, the device type and the grid, never from a timing or from the memory free at the time, so the same call
+makes the same choices on the same kind of GPU.
 
 | option | values | what it does |
 |---|---|---|
 | `rhs` | `"auto"`, `"fused"`, `"model"` | `"fused"` evaluates the drift `div(M grad(mu_loc + W * rho))` itself in one pass, `mu_loc` and `M` once per cell and step; `"model"` calls the model's forward. `"auto"` takes `"fused"` for a `NonlocalKernel` whose `forward`, `mobility` and chemical potential are the class's own (not overridden in a subclass and not replaced on the instance) and that has no forward hook. The fused drift is checked against the forward on the initial state |
 | `cell_fn` | `"auto"`, `"kernel"`, `"model"`, `"compile"`, a callable | the fused pass's per-cell `mu_loc` and `M`: a GPU kernel generated for the model (`"kernel"`), the model's own functions (`"model"`), those under `torch.compile`, or a hook `cell_fn(rho, kBT, T) -> (mu_loc, M or None)`. `"auto"` takes the kernel for a float32 state on CUDA when the model's per-cell work is at most `CELL_KERNEL_MAX_WORK` multiply-adds, else the model's functions. A hook and `"compile"` refuse `v_ext` and `kbt_field` |
 | `precision` | `"fp32"`, `"tf32x3"`, `"fp16"` | the products of the cell kernel: IEEE at the run's dtype (the default); three TF32 products per float32 product, which differ from float32 at round-off; half-precision operands with float32 sums, for noisy ensembles only (refused without noise). The last two need the fused path and the kernel, on CUDA in float32 |
+| `n_gpus` | an int `>= 1` | the GPUs of this node to run on ([Several GPUs](#several-gpus-n_gpus)) |
 | `info` | a dict | receives what ran and why (below) |
 
 Advanced options, which no run needs to set:
 
 | option | values | what it does |
 |---|---|---|
+| `cell_chunk` | `"auto"`, an int, `None` | `"auto"` evaluates the per-cell functions of a box in chunks of whole planes of cells only where the box would not fit in the GPU's memory whole; an int is the largest number of cells per evaluation, rounded down to whole planes and at least one plane, `None` never chunks. A batch is never chunked |
 | `graph` | `"auto"`, `True`, `False` | capture each kind of step in a CUDA graph and replay it; `"auto"` does so on CUDA and steps without a graph where the capture fails, `True` raises there |
 | `bound_eig` | `"auto"`, `"batched"`, `"exact"` | how `m_stab="bound"` with `refresh_every` recomputes its bound: on the GPU for every row at once (`"batched"`, which `"auto"` takes), or with `rollout_imex`'s own function row by row (`"exact"`) |
 | `eig_method` | `"auto"`, `"kernel"`, `"torch"`, `"eigvalsh"` | the eigenvalue solve of `"batched"` |
 
 The dtype is not an option: it follows the inputs, as in `rollout_imex` ([Precision](#precision)), and
 `precision="fp64"` is refused with a pointer to `aipf.solve.precision.cast_pair`. Whatever `precision`, TF32 is off
-for the run and the caller's flags are put back afterwards, so they change no bit. `stabiliser_log` is refused.
-`aipf.rollout.SpeedUpSPDE`, the engine behind `rollout_speedup`, takes the same options and runs a batch through
-`.run(rho_hat0, boxes, T, dt, n_steps, save_every=..., generators=...)`.
+for the run (in the worker processes of `n_gpus` too) and the caller's flags are put back afterwards, so they
+change no bit. `stabiliser_log` is refused. `aipf.rollout.SpeedUpSPDE`, the engine behind `rollout_speedup`,
+takes the same options and runs a batch through `.run(rho_hat0, boxes, T, dt, n_steps, save_every=...,
+generators=...)`.
 
 `info` receives `rhs`; `cell_fn` (`"cell_kernels"`, `"model"`, `"compile"` or `"callable"`, and `None` where `rhs`
 is `"model"`), `cell_work` and `cell_work_max` (what the rule
-read) and `cell_fn_auto` (why `"auto"` took the model's functions); `graph` and `graph_error`; `precision`, `dtype`
-and `tf32_caller` (the caller's TF32 flags); `fields` (the fields given); and `loop_seconds`, the wall time of the
-stepping loop with setup and capture excluded.
+read) and `cell_fn_auto` (why `"auto"` took the model's functions); `graph` and `graph_error`; `cell_chunk` and
+`cell_chunk_why`, with `memory_estimate` and `memory_total` (and, where a box is chunked,
+`memory_estimate_chunked`); `precision`, `dtype` and `tf32_caller` (the caller's TF32 flags); `fields` (the fields
+given); `loop_seconds`, the wall time of the stepping loop with setup and capture excluded (on several GPUs rank
+0's, and for a batch split by rows the slowest GPU's; a box split over GPUs or chunked steps with no warm-up, so
+there it includes the first step's one-time costs, and a speed per step is best taken from the difference of two
+runs, as in the speed table below); and on several GPUs `n_gpus`, `split` (`"box"` or `"rows"`), `launch`,
+`tf32_workers` (spawned workers) and, for a box, `group_size` (the processes it is split over) or, for rows, each
+GPU's own record under `ranks`.
 
 The `cell_fn` rule reads only the model's structure, never a timing. Its threshold, 20,000 multiply-adds per cell
 (the local nets forward and back plus the mobility net), was measured on an H200 over 120 synthetic models of 2,
@@ -271,6 +281,20 @@ break-even fell on the other side. On another GPU the crossover may move; force 
 On a CUDA device each kind of step is captured once in a CUDA graph and replayed. A model whose per-cell
 functions read a tensor back to the host (`.item()`, `.tolist()`) cannot be captured: its run steps without
 a graph, with the same frames, and `info["graph_error"]` says why.
+
+Large boxes need no option. A box whose run would not fit in the GPU's memory whole has its per-cell
+functions evaluated in chunks of whole planes of cells (on one GPU through the same loop a split box runs).
+The choice compares an estimate of the unchunked run's peak memory, from the grid, the batch, the species
+and the model's structure, with 0.7 of the GPU's total memory, never with what is free at the time, so the
+same call chunks the same way on the same kind of GPU; `info["cell_chunk"]` and `info["cell_chunk_why"]`
+record the chunk and why. The estimate was fitted to the peaks measured on an H200 over synthetic models of
+1-6 species and checked on the published ones; on one H200 the published H/He model runs whole up to 484^3
+cells and chunked above (on two, whole up to 628^3). Chunks of 2^20 cells changed no bit (measured: the
+published H/He and Fe/B models, cell kernels and the models' own functions, one GPU and two, five steps),
+nor did single planes with the cell kernels (H/He); with the models' own functions single planes of 256 cells
+changed the last bits (the networks' matrix products then see fewer rows). On one GPU a chunked box runs
+that loop instead of the engine, which agrees with the engine at float32 round-off (at most 2.8e-7 relative
+over five steps). A batch of several boxes is never chunked.
 
 ### What is bit for bit
 
@@ -285,20 +309,86 @@ each frame's scale, the `k = 0` mode and the fluctuations measured separately.
 | `rhs="fused"`, with either `cell_fn`, against `rollout_imex` | round-off | the drift's sums run in another order (in the kernel, in registers per cell) |
 | a row of a batch against its one-box run | round-off | the networks' matrix products and the transforms see a larger batch |
 | CUDA graph against no graph; `refresh_every` against chained calls; the caller's TF32 flags on against off | bit for bit | the same operations |
+| `n_gpus=2`, one box split, against one GPU | round-off: within `1e-5` relative in the tests (`1e-12` in float64); at most 2.7e-7 over five steps on the H/He 480^3, Fe/B 512^3 and rain-column boxes of the speed table, with both fields | the transforms over slabs add in another order |
+| `n_gpus=2`, rows, against the same block of rows on one GPU | round-off, bit for bit where both run in processes with the same history | a spawned worker is a fresh process, and on CUDA a run's last bits can depend on what ran before it in the process |
+| a chunked box against the same box unchunked, both through the slab loop | bit for bit with chunks of 2^20 cells (measured); round-off with small chunks of the models' own functions | a matrix product over fewer rows rounds differently |
+| a chunked box on one GPU against the engine | round-off | the slab loop's transforms |
 | `precision="tf32x3"` against `"fp32"` | round-off | three TF32 products per float32 product |
 | `precision="fp16"` against `"fp32"` | not round-off: compare ensemble statistics only | half-precision operands move a trajectory by tens of percent of the fluctuation amplitude |
 
 The local Hessian of the frozen operator, an autograd Hessian, can round its last bit differently on the first
 calls in a process on CUDA; bit-for-bit comparisons warm it up first or share it between the two runs.
 
+### Speed
+
+Simulated nanoseconds per wall-clock day for one box (`86400 dt / (seconds per step)`), measured on H200 GPUs in
+float32, every option not named at its default. The seconds per step come from the stepping loop's timer
+(`info["loop_seconds"]`; for `rollout_imex`, which reports none, the wall time of the call): the difference
+between a run of `10 + D` steps and one of 10, with `D` steps taking at least 5 s, median of three such pairs.
+A batch of `B` boxes advances every box by one step per step, so it gives `B` times the figure per box.
+
+| system, grid | `B` | `rollout_imex` | `rollout_speedup` | `cell_fn="model"` | `n_gpus=2` |
+|---|---|---|---|---|---|
+| H/He 24^3 | 1 | 61.0 | 582 | 479 | 50.9 |
+| H/He 24^3 | 8 | 61.0 | 2,098 (262 each) | 1,601 (200 each) | 3,101 (388 each) |
+| H/He 24^3 | 36 | 61.0 | 3,084 (85.7 each) | 2,285 (63.5 each) | 5,439 (151 each) |
+| Fe/B 32^3 | 1 | 52.4 | 167 | 167 | 37.8 |
+| Fe/B 32^3 | 8 | 52.4 | 424 (53.0 each) | 424 (53.0 each) | 695 (86.8 each) |
+| Fe/B 32^3 | 36 | 52.4 | 509 (14.1 each) | 509 (14.1 each) | 971 (27.0 each) |
+| H/He 240^3 | 1 | 2.12 | 3.35 | 2.47 | 6.26 |
+| H/He 480^3 | 1 | 0.265 | 0.419 | 0.308 | 0.822 |
+| Fe/B 512^3 | 1 | out of memory | 0.130 | 0.131 | 0.248 |
+| rain column 192 x 192 x 256, both fields | 1 | 3.24 | 4.94 | 3.65 | 9.86 |
+
+The runs: the published H/He model with noise (Itô, amplitude `kB T` at 7000 K, filter width 2), `m_stab="max"` and
+the solver block of its declaration (trust-domain projection), `dt` 5 fs, `T` 7000 K (the rows of a batch at 7000,
+6500 and 7500 K in turn); the published Fe/B model without noise, `m_stab="mean"`, trust-domain projection, `dt`
+2 fs, `T` 1800 K (rows at 1800, 1700 and 1900 K); both from mean densities with small random fluctuations. The rain
+column is `experiments/hhe/column.py`'s walled column at its declared settings, with its `v_ext` and a
+`kbt_field` rising linearly from 3700 K at the top to 3900 K at the bottom, `dt` 5 fs. `rollout_imex` steps one box
+at a time, so `B` boxes in turn give its `B = 1` figure in total. For Fe/B the default `cell_fn` is the model's
+own functions (its per-cell work is above the threshold), so the two middle columns run the same configuration;
+at 512^3 the default chunks its per-cell functions (2^21 cells per evaluation), on one GPU and on two, and
+`rollout_imex` does not fit on one H200.
+
+At every size the default run on one GPU was faster than `rollout_imex`. Splitting one box over two GPUs gave 1.9
+to 2.0 times one GPU on the boxes of 240^3 cells and more and on the rain column, and batches gain from two GPUs,
+which take a block of rows each. One small box split over two GPUs is slower than on one, and slower than
+`rollout_imex`: a split step runs without a CUDA graph and exchanges slabs between the GPUs several times per
+step, which a box of some ten thousand cells does not amortise.
+
 ### Known limitations
 
+- A small box (the 24^3 and 32^3 boxes above) is slower split over GPUs than on one; give `n_gpus > 1` large
+  boxes or batches.
 - A pair kernel evaluated by a lattice sum (the published Lennard-Jones model's) has no value at a bare `|k|` and
   is refused by `rollout_imex`'s frozen operator, and so by `rollout_speedup`.
 - A model whose per-cell functions read a tensor back to the host (a Taylor local energy with
   `u_variable="difference"` reads its exponents with `.tolist()`) steps without a CUDA graph, which costs most
   on small boxes.
 - `stabiliser_log` is refused.
+
+### Several GPUs: `n_gpus`
+
+`n_gpus=2` splits one box over two GPUs: each GPU holds a slab of the box, the transforms run over the whole
+box, and the noise is the one-GPU draw, so the frames differ from a one-GPU run only at round-off. A batch of
+boxes is spread over the GPUs by rows instead, each block of rows run as one batch on one GPU. The call starts
+one worker process per GPU and returns the frames as before; the model must pickle (its class importable by
+module path), and a script that calls it must start from `if __name__ == "__main__":`. `v_ext` and `kbt_field`
+are checked in the calling process before any worker starts, and each GPU moves only its slab of them to its
+memory. The frames come back through a file in the temporary directory (`TMPDIR`), one copy of the trajectory.
+A box split over GPUs refuses `rhs="model"`, `graph=True`, `cell_fn="compile"`, the batched bound refresh
+(`bound_eig` and `eig_method` stay `"auto"`, and a refresh runs `rollout_imex`'s exact eigenvalues) and a model
+whose drift the fused right-hand side is not (the rule of `rhs="auto"`), all before any worker starts, and steps
+without a graph. A per-row `noise["kBT_noise"]` reaches each block of rows cut to its rows. Each worker runs with
+TF32 off and records the settings it ran with in `info["tf32_workers"]`.
+
+Under `torchrun --nproc_per_node=N`, run the same script with `n_gpus=N`: the launch's processes are used,
+each on its local GPU, and rank 0 returns the frames while the others return `None`. A split box gathers each
+saved frame on rank 0 only. A batch split by rows meets, once every block is done, in a CPU (gloo) group of its
+own that waits up to a week for the slowest block, so ranks with shorter blocks (or none, when `B < N`) do not run
+into the default group's timeout; rank 0 then collects the frames one saved frame at a time on the CPU, and every
+rank's generators of every row end where a one-GPU run leaves them.
 
 ## Outputs
 
