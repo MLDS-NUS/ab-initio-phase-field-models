@@ -96,6 +96,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
                    help="run the one-field stage on a --T-grid/--T-grid-n that differs "
                         "from the declared defaults['diagnose']['one_field']['T_grid']; "
                         "without it such a grid is refused")
+    p.add_argument("--workers", type=int, default=None, metavar="N",
+                   help="processes for the independent temperature and pressure rows of "
+                        "phase_diagram, stability_map and dome, one torch thread each; the "
+                        "outputs are the serial one-thread run's, bit for bit (default: "
+                        "the site fact diagnose_workers, AIPF_DIAGNOSE_WORKERS or [site] "
+                        "diagnose_workers in aipf.toml, else 1, serial)")
     p.set_defaults(func=run)
 
 
@@ -125,12 +131,15 @@ def run(args: argparse.Namespace) -> int:
             return 2
     from aipf.diagnose.run import check_declared, check_diagnosable, request_T_grid
     from aipf.diagnose.run import run as diagnose
+    from aipf.diagnose.parallel import worker_count
+    from aipf.site import MissingSiteFact
     try:
+        workers = worker_count(args.workers)
         check_diagnosable(system)
         request_T_grid(declared, tuple(args.stage), tuple(args.pressure or ()),
                        args.t_grid, override_declared=args.override_declared)
         check_declared(declared, tuple(args.stage))
-    except ValueError as refused:
+    except (ValueError, MissingSiteFact) as refused:
         print(f"aipf diagnose: {refused}", file=sys.stderr)
         return 2
     out_dir = diagnose(system, ckpt,
@@ -139,6 +148,7 @@ def run(args: argparse.Namespace) -> int:
                        pressures=tuple(args.pressure or ()),
                        T_grid=args.t_grid,
                        override_declared=args.override_declared,
+                       workers=workers,
                        **declared)
     print(out_dir)
     return 0

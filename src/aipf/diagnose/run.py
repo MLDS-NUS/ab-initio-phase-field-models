@@ -8,10 +8,13 @@ Output lands under the checkpoint's md5 digest. Every threshold is a required de
 ``one_field_phase_diagram`` -> ``one_field_phase_diagram.npz`` (:mod:`.one_field`); plus ``summary.csv``."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import csv as _csv
 import hashlib
+import itertools
 import json
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -30,6 +33,7 @@ from aipf.train.pressure import pressure_from_model
 
 from . import kappa as _kappa
 from . import one_field as _one_field
+from . import parallel as _parallel
 from . import thermo
 from .stages import STAGES
 
@@ -349,24 +353,88 @@ def _tensor(rho: np.ndarray):
 PRESSURE_ROUTES = ("protocol", "closed_form")
 
 
+#: ``W_hat(0)`` per pair kernel, as ``(weights, {dtype: (n, n)})``, weakly keyed by the kernel module so
+#: that a model no longer used takes its values with it.
+_W_HAT_ZERO: "weakref.WeakKeyDictionary[torch.nn.Module, tuple]" = weakref.WeakKeyDictionary()
+
+
+def _kernel_weights(kernel: torch.nn.Module) -> tuple:
+    """Every parameter and buffer of ``kernel``: name, dtype, device, shape and a digest of its bytes."""
+    out = []
+    for name, tensor in itertools.chain(kernel.named_parameters(), kernel.named_buffers()):
+        data = tensor.detach().to("cpu").contiguous().reshape(-1).view(torch.uint8).numpy()
+        out.append((name, str(tensor.dtype), str(tensor.device), tuple(tensor.shape),
+                    hashlib.blake2b(data, digest_size=16).digest()))
+    return tuple(out)
+
+
 def _w_hat_zero(model, dtype, what: str) -> torch.Tensor:
-    """``W_hat(0)`` ``(n, n)`` of a pair-kernel rung whose evaluator reads ``|k|`` alone; refuses otherwise."""
-    if getattr(model.kernel.evaluator, "reads_geometry", False):
+    """``W_hat(0)`` ``(n, n)`` of a pair-kernel rung whose evaluator reads ``|k|`` alone, at a bare
+    ``|k| = 0`` of ``dtype``; refuses otherwise.
+
+    ``W_hat(0)`` reads the kernel alone, so it is evaluated once per kernel, kernel weights (the bytes,
+    dtype and device of every parameter and buffer) and ``dtype``, and held: a weight changed in place,
+    a loaded state or a move to another device or dtype evaluates it again. It is evaluated without
+    autograd, on one torch thread, as a row of :mod:`.parallel` runs. Each call returns its own copy."""
+    kernel = model.kernel
+    if getattr(kernel.evaluator, "reads_geometry", False):
         raise NotImplementedError(
             f"{what} reads W_hat(0) at a bare |k| = 0, and this model's kernel "
             f"evaluator (kernel_evaluator='lattice_sum') has no value there "
             f"without a grid and a box: {what} under kernel_evaluator="
             f"'lattice_sum' is not supported")
-    return model.kernel.w_hat(torch.zeros(1, dtype=dtype))[0]
+    weights = _kernel_weights(kernel)
+    held = _W_HAT_ZERO.get(kernel)
+    if held is None or held[0] != weights:
+        held = (weights, {})
+        _W_HAT_ZERO[kernel] = held
+    value = held[1].get(dtype)
+    if value is None:
+        threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            with torch.no_grad():
+                value = kernel.w_hat(torch.zeros(1, dtype=dtype))[0]
+        finally:
+            torch.set_num_threads(threads)
+        held[1][dtype] = value
+    return value.clone()
+
+
+def _pair_quadratic(r: torch.Tensor, w0: torch.Tensor) -> torch.Tensor:
+    """``r . W r`` per row, contracted left to right (``r W`` first), with no contraction-order search.
+
+    A three-operand ``torch.einsum`` searches for a contraction order on every call. On the two-channel
+    states of the closed-form route that search picks the left-to-right order anyway, so skipping it
+    leaves every sum as it was and saves the search."""
+    import torch.backends.opt_einsum as opt_einsum
+
+    searched = opt_einsum.enabled
+    opt_einsum.enabled = False
+    try:
+        return torch.einsum("ni,ij,nj->n", r, w0, r)
+    finally:
+        opt_einsum.enabled = searched
+
+
+def _isobar_w_hat0(model, isobar: Mapping[str, Any]) -> Optional[torch.Tensor]:
+    """The float64 ``W_hat(0)`` the declared ``isobar``'s pressure reads: the held one
+    (:func:`_w_hat_zero`) on the ``"closed_form"`` route, ``None`` on the ``"protocol"`` route, which
+    reads none. A stage evaluates it here once and hands it to every row, workers included."""
+    if isobar.get("pressure_route") != "closed_form":
+        return None
+    return _w_hat_zero(model, torch.float64, "the closed-form pressure")
 
 
 def model_pressure(model, rho: np.ndarray, T: float, *,
-                   route: str) -> np.ndarray:
+                   route: str, w0: Optional[torch.Tensor] = None) -> np.ndarray:
     """``P(rho)`` in the model's own energy-per-volume unit, by the declared ``route`` (:data:`PRESSURE_ROUTES`).
 
     ``model``: the functional (``"closed_form"`` needs a pair-kernel one). ``rho``: uniform states,
     ``(P, n_species)``, in the model's density unit. ``T``: the temperature (K). ``route``: one of
-    :data:`PRESSURE_ROUTES`."""
+    :data:`PRESSURE_ROUTES`. ``w0``: ``"closed_form"`` only, the model's float64 ``W_hat(0)`` when the
+    caller holds it already (the stages hand theirs to every row); ``None`` reads the held one
+    (:func:`_w_hat_zero`)."""
     if route == "closed_form":
         r = torch.tensor(np.ascontiguousarray(rho), dtype=torch.float64)
         kBT = torch.full((r.shape[0],), model.kB * float(T),
@@ -374,8 +442,9 @@ def model_pressure(model, rho: np.ndarray, T: float, *,
         mu_local = model.f_local.mu_pointwise(r, kBT)
         with torch.no_grad():
             f_local = model.f_local.f_pointwise(r, kBT)
-            w0 = _w_hat_zero(model, torch.float64, "the closed-form pressure")
-            quad = 0.5 * torch.einsum("ni,ij,nj->n", r, w0, r)
+            if w0 is None:
+                w0 = _w_hat_zero(model, torch.float64, "the closed-form pressure")
+            quad = 0.5 * _pair_quadratic(r, w0)
             return ((mu_local * r).sum(-1) - f_local + quad).numpy()
     if route != "protocol":
         raise ValueError(
@@ -417,7 +486,8 @@ def bulk_free_energy(model, rho: np.ndarray, T: float) -> np.ndarray:
 def isobar_scale(model, P: float, x: np.ndarray, T: float, *, manifold,
                  pressure_unit: float, poly_degree: int, s_lo: float,
                  s_hi: float, n_scan: int, n_iter: int,
-                 n_species: int, pressure_route: str) -> np.ndarray:
+                 n_species: int, pressure_route: str,
+                 w0: Optional[torch.Tensor] = None) -> np.ndarray:
     """``s(x)`` with ``P_model(s n_manifold(x), T) = P``; NaN where the window has no rising (stable) root.
 
     ``model``: the functional. ``P``: the isobar, in the unit one ``pressure_unit`` of model pressure is.
@@ -429,20 +499,26 @@ def isobar_scale(model, P: float, x: np.ndarray, T: float, *, manifold,
     ``n_scan``: points of the bracketing scan over the window.
     ``n_iter``: bisection steps after the scan.
     ``n_species``: the channel count (two).
-    ``pressure_route``: one of :data:`PRESSURE_ROUTES`."""
+    ``pressure_route``: one of :data:`PRESSURE_ROUTES`.
+    ``w0``: ``"closed_form"`` only, the model's float64 ``W_hat(0)`` when the caller holds it (the stages
+    hand theirs to every row); ``None`` reads the held one (:func:`_w_hat_zero`) once per isobar."""
     P_target = float(P) * float(pressure_unit)
     n_eos = manifold_density(manifold, x, T, poly_degree=poly_degree)
+
+    w0 = [] if w0 is None else [w0]  # W_hat(0) of the closed form, read once
 
     def residual(s: np.ndarray) -> np.ndarray:
         """``P_model - P`` on one or several scale rows."""
         s = np.atleast_2d(np.asarray(s, dtype=np.float64))
         if pressure_route == "closed_form":
             _states(x, n_eos, n_species)  # refuses anything but two channels
+            if not w0:
+                w0.append(_w_hat_zero(model, torch.float64, "the closed-form pressure"))
             # ((1 - x) n) s, one call per row: the rounding the published isobars carry
             return np.stack([
                 model_pressure(model, np.stack([(1.0 - x) * n_eos * row,
                                                 x * n_eos * row], axis=1),
-                               T, route=pressure_route) - P_target
+                               T, route=pressure_route, w0=w0[0]) - P_target
                 for row in s])
         rho = np.concatenate([_states(x, n_eos * row, n_species)
                               for row in s], axis=0)
@@ -527,7 +603,8 @@ def binodal_on_isobar(model, P: float, T: float, x: np.ndarray, *, manifold,
                       s_hi: float, n_scan: int, n_iter: int,
                       min_path_points: int, min_tie_gap: float,
                       central_lo_max: float, central_width_max: float,
-                      n_species: int, pressure_route: str):
+                      n_species: int, pressure_route: str,
+                      w0: Optional[torch.Tensor] = None):
     """``(x_lo, x_hi, max|s - 1|)`` at ``(P, T)``: the widest central tie (``x_lo < central_lo_max``,
     width ``< central_width_max``) of ``g`` on the isobar, else the widest tie; NaN pair if none.
 
@@ -539,11 +616,12 @@ def binodal_on_isobar(model, P: float, T: float, x: np.ndarray, *, manifold,
     ``min_tie_gap``: the narrowest composition gap a lower-hull facet must span to count as a tie.
     ``central_lo_max``: a central tie's left end lies below this fraction.
     ``central_width_max``: a central tie is narrower than this.
-    ``n_species``: the channel count (two). ``pressure_route``: one of :data:`PRESSURE_ROUTES`."""
+    ``n_species``: the channel count (two). ``pressure_route``: one of :data:`PRESSURE_ROUTES`.
+    ``w0``: as :func:`isobar_scale`."""
     s = isobar_scale(model, P, x, T, manifold=manifold,
                      pressure_unit=pressure_unit, poly_degree=poly_degree,
                      s_lo=s_lo, s_hi=s_hi, n_scan=n_scan, n_iter=n_iter,
-                     n_species=n_species, pressure_route=pressure_route)
+                     n_species=n_species, pressure_route=pressure_route, w0=w0)
     ok = np.isfinite(s)
     if int(ok.sum()) < int(min_path_points):
         return np.nan, np.nan, np.nan
@@ -626,9 +704,37 @@ def manifolds(system: System, declared: Mapping[str, Any]):
     return out
 
 
+def _dome_row(payload, task) -> tuple:
+    """One pressure of the dome scan: ``(bin_lo, bin_hi)`` over the temperature grid, walked upward until
+    ``close_after`` temperatures in a row have no tie."""
+    model, kw = payload
+    P, manifold = task
+    T_grid = kw["T_grid"]
+    bin_lo = np.full(len(T_grid), np.nan)
+    bin_hi = np.full(len(T_grid), np.nan)
+    blank = 0
+    for ti, T in enumerate(T_grid):
+        lo, hi, _tilt = binodal_on_isobar(
+            model, float(P), float(T), kw["x"], manifold=manifold,
+            n_species=kw["n_species"], w0=kw["w_hat0"], **kw["binodal"], **kw["isobar"])
+        bin_lo[ti], bin_hi[ti] = lo, hi
+        blank = 0 if np.isfinite(lo) else blank + 1
+        if blank >= kw["close_after"]:
+            break
+    return bin_lo, bin_hi
+
+
+def _dome_warm(payload, task) -> None:
+    """A worker's throwaway evaluation before its first pressure: the first temperature only."""
+    model, kw = payload
+    P, manifold = task
+    binodal_on_isobar(model, float(P), float(kw["T_grid"][0]), kw["x"], manifold=manifold,
+                      n_species=kw["n_species"], w0=kw["w_hat0"], **kw["binodal"], **kw["isobar"])
+
+
 def _dome_scan(model, system: System, declared: Mapping[str, Any],
-               out_dir: Path) -> dict:
-    """The dense pressure scan, and its apex per slice."""
+               out_dir: Path, *, workers: int = 1) -> dict:
+    """The dense pressure scan, and its apex per slice; the pressures over ``workers`` processes."""
     spec = dict(_need(declared, "dome"))
     by_pressure = manifolds(system, declared)
     anchors = tuple(float(a) for a in spec["anchor_pressures"])
@@ -646,25 +752,24 @@ def _dome_scan(model, system: System, declared: Mapping[str, Any],
     T_last = np.full(len(P_grid), np.nan)
     anchor_P = np.full(len(P_grid), np.nan)
 
+    kw = dict(T_grid=T_grid, x=x, close_after=close_after, isobar=isobar,
+              n_species=system.n_species,
+              binodal=dict(pressure_unit=float(_need(declared, "pressure_unit")),
+                           poly_degree=int(_need(declared, "poly_degree")),
+                           min_path_points=int(_need(declared, "min_path_points")),
+                           min_tie_gap=float(_need(declared, "min_tie_gap")),
+                           central_lo_max=float(_need(declared, "central_lo_max")),
+                           central_width_max=float(_need(declared, "central_width_max"))))
+    tasks = []
     for pi, P in enumerate(P_grid):
         anchor = nearest_anchor(float(P), anchors)
         anchor_P[pi] = anchor
-        manifold = by_pressure[anchor]
-        blank = 0
-        for ti, T in enumerate(T_grid):
-            lo, hi, _tilt = binodal_on_isobar(
-                model, float(P), float(T), x, manifold=manifold,
-                pressure_unit=float(_need(declared, "pressure_unit")),
-                poly_degree=int(_need(declared, "poly_degree")),
-                min_path_points=int(_need(declared, "min_path_points")),
-                min_tie_gap=float(_need(declared, "min_tie_gap")),
-                central_lo_max=float(_need(declared, "central_lo_max")),
-                central_width_max=float(_need(declared, "central_width_max")),
-                n_species=system.n_species, **isobar)
-            bin_lo[pi, ti], bin_hi[pi, ti] = lo, hi
-            blank = 0 if np.isfinite(lo) else blank + 1
-            if blank >= close_after:
-                break
+        tasks.append((P, by_pressure[anchor]))
+    kw["w_hat0"] = _isobar_w_hat0(model, isobar) if tasks else None
+    rows = _parallel.map_rows(_dome_row, (model, kw), tasks, workers=workers,
+                              warm=_dome_warm)
+    for pi, (lo_row, hi_row) in enumerate(rows):
+        bin_lo[pi], bin_hi[pi] = lo_row, hi_row
         Tc_fit[pi], w0[pi], T_last[pi] = _apex(
             declared, T_grid, bin_lo[pi], bin_hi[pi], T_step)
 
@@ -675,10 +780,70 @@ def _dome_scan(model, system: System, declared: Mapping[str, Any],
     return scan
 
 
+#: The six read-offs of one ``phase_diagram`` row, NaN where the row has none.
+_PHASE_ROW_KEYS = ("bin_lo", "bin_hi", "bin1d_lo", "bin1d_hi", "spmat_lo", "spmat_hi")
+
+
+def _phase_row(payload, task) -> tuple:
+    """One ``(P, T)`` row of the ``phase_diagram`` stage: ``(read-offs, iso_s)``, the read-offs a dict over
+    :data:`_PHASE_ROW_KEYS`."""
+    model, kw = payload
+    P, T, manifold = task
+    x, unit, degree = kw["x"], kw["unit"], kw["degree"]
+    row = {key: np.nan for key in _PHASE_ROW_KEYS}
+    s = isobar_scale(model, float(P), x, float(T), manifold=manifold,
+                     pressure_unit=unit, poly_degree=degree,
+                     n_species=kw["n_species"], w0=kw["w_hat0"], **kw["isobar"])
+    iso_s = isobar_scale(
+        model, float(P), kw["iso_x"], float(T), manifold=manifold,
+        pressure_unit=unit, poly_degree=degree,
+        n_species=kw["n_species"], w0=kw["w_hat0"], **kw["isobar"])
+    ok = np.isfinite(s)
+    if int(ok.sum()) < int(kw["min_path_points"]):
+        return row, iso_s
+    xs = x[ok]
+    n = manifold_density(manifold, xs, float(T),
+                         poly_degree=degree) * s[ok]
+    g = tangent_free_energy(model, xs, n, float(T), float(P),
+                            pressure_unit=unit,
+                            n_species=kw["n_species"])
+
+    # the declared route, under the declared lever anchor
+    tie = thermo.binodal(kw["route"], T=float(T),
+                         f=lambda xx, _T, _x=xs, _g=g: float(
+                             np.interp(xx, _x, _g)),
+                         grid=xs, anchor=kw["x_bar"])
+    if tie is not None:
+        row["bin_lo"], row["bin_hi"] = tie
+
+    # the widest tie overlapping the concave stretch
+    slope = np.gradient(g, xs)
+    ties = _ties(xs, g, kw["min_tie_gap"])
+    if ties:
+        curvature = np.gradient(slope, xs)
+        concave = np.where(curvature < 0.0)[0]
+        pool = ties
+        if concave.size:
+            lo_x, hi_x = xs[concave[0]], xs[concave[-1]]
+            pool = [t for t in ties
+                    if xs[t[0]] <= hi_x and xs[t[1]] >= lo_x] or ties
+        a, b = max(pool, key=lambda ab: xs[ab[1]] - xs[ab[0]])
+        row["bin1d_lo"], row["bin1d_hi"] = xs[a], xs[b]
+
+    # the linearly unstable interval, from the same curve
+    roots = thermo.spinodal(
+        lambda xx, _T, _x=xs, _d=slope: float(np.interp(xx, _x, _d)),
+        float(T), (float(xs[0]), float(xs[-1])))
+    if len(roots) >= 2:
+        row["spmat_lo"], row["spmat_hi"] = roots[0], roots[-1]
+    return row, iso_s
+
+
 def _phase_diagram(model, system: System, pressures: Sequence[float],
                    T_grid: np.ndarray, declared: Mapping[str, Any],
-                   out_dir: Path) -> list:
-    """One isobaric slice per requested pressure, under fixed key names."""
+                   out_dir: Path, *, workers: int = 1) -> list:
+    """One isobaric slice per requested pressure, under fixed key names; the ``(P, T)`` rows over
+    ``workers`` processes."""
     by_pressure = manifolds(system, declared)
     isobar = dict(_need(declared, "isobar"))
     unit = float(_need(declared, "pressure_unit"))
@@ -690,81 +855,52 @@ def _phase_diagram(model, system: System, pressures: Sequence[float],
     x = declared_grid(_need(declared, "x_grid"))
     iso_x = declared_grid(_need(declared, "iso_x_grid"))
     min_tie_gap = float(_need(declared, "min_tie_gap"))
+    min_path_points = _need(declared, "min_path_points")
     T_step = float(T_grid[1] - T_grid[0]) if len(T_grid) > 1 else np.nan
     written = []
 
-    for P in pressures:
-        manifold = by_pressure[float(P)]
-        n_T = len(T_grid)
-        out = {key: np.full(n_T, np.nan) for key in
-               ("bin_lo", "bin_hi", "bin1d_lo", "bin1d_hi",
-                "spmat_lo", "spmat_hi")}
-        iso_s = np.full((n_T, len(iso_x)), np.nan)
-        for ti, T in enumerate(T_grid):
-            s = isobar_scale(model, float(P), x, float(T), manifold=manifold,
-                             pressure_unit=unit, poly_degree=degree,
-                             n_species=system.n_species, **isobar)
-            iso_s[ti] = isobar_scale(
-                model, float(P), iso_x, float(T), manifold=manifold,
-                pressure_unit=unit, poly_degree=degree,
-                n_species=system.n_species, **isobar)
-            ok = np.isfinite(s)
-            if int(ok.sum()) < int(_need(declared, "min_path_points")):
-                continue
-            xs = x[ok]
-            n = manifold_density(manifold, xs, float(T),
-                                 poly_degree=degree) * s[ok]
-            g = tangent_free_energy(model, xs, n, float(T), float(P),
-                                    pressure_unit=unit,
-                                    n_species=system.n_species)
+    kw = dict(x=x, iso_x=iso_x, unit=unit, degree=degree, isobar=isobar, route=route,
+              x_bar=x_bar, min_tie_gap=min_tie_gap, min_path_points=min_path_points,
+              n_species=system.n_species)
+    tasks = [(P, T, by_pressure[float(P)]) for P in pressures for T in T_grid]
+    kw["w_hat0"] = _isobar_w_hat0(model, isobar) if tasks else None
+    # the rows arrive in serial order; each pressure is written as soon as its rows are in
+    with contextlib.closing(_parallel.iter_rows(_phase_row, (model, kw), tasks,
+                                                workers=workers)) as rows:
+        for P in pressures:
+            n_T = len(T_grid)
+            out = {key: np.full(n_T, np.nan) for key in _PHASE_ROW_KEYS}
+            iso_s = np.full((n_T, len(iso_x)), np.nan)
+            for ti in range(n_T):
+                row, iso_s[ti] = next(rows)
+                for key in _PHASE_ROW_KEYS:
+                    out[key][ti] = row[key]
 
-            # the declared route, under the declared lever anchor
-            tie = thermo.binodal(route, T=float(T),
-                                 f=lambda xx, _T, _x=xs, _g=g: float(
-                                     np.interp(xx, _x, _g)),
-                                 grid=xs, anchor=x_bar)
-            if tie is not None:
-                out["bin_lo"][ti], out["bin_hi"][ti] = tie
-
-            # the widest tie overlapping the concave stretch
-            slope = np.gradient(g, xs)
-            ties = _ties(xs, g, min_tie_gap)
-            if ties:
-                curvature = np.gradient(slope, xs)
-                concave = np.where(curvature < 0.0)[0]
-                pool = ties
-                if concave.size:
-                    lo_x, hi_x = xs[concave[0]], xs[concave[-1]]
-                    pool = [t for t in ties
-                            if xs[t[0]] <= hi_x and xs[t[1]] >= lo_x] or ties
-                a, b = max(pool, key=lambda ab: xs[ab[1]] - xs[ab[0]])
-                out["bin1d_lo"][ti], out["bin1d_hi"][ti] = xs[a], xs[b]
-
-            # the linearly unstable interval, from the same curve
-            roots = thermo.spinodal(
-                lambda xx, _T, _x=xs, _d=slope: float(np.interp(xx, _x, _d)),
-                float(T), (float(xs[0]), float(xs[-1])))
-            if len(roots) >= 2:
-                out["spmat_lo"][ti], out["spmat_hi"][ti] = roots[0], roots[-1]
-
-        Tc_fit, w0, _T_last = _apex(declared, T_grid, out["bin_lo"],
-                                     out["bin_hi"], T_step)
-        res = dict(T=np.asarray(T_grid, dtype=np.float64), **out,
-                   Tc_fit=Tc_fit, w0=w0, iso_x=iso_x, iso_s=iso_s,
-                   isobar_P_GPa=np.float64(P),
-                   isobar="model")
-        target = out_dir / f"P{int(P)}GPa"
-        target.mkdir(parents=True, exist_ok=True)
-        np.savez(target / "phase_diagram.npz", **res)
-        written.append(res)
+            Tc_fit, w0, _T_last = _apex(declared, T_grid, out["bin_lo"],
+                                         out["bin_hi"], T_step)
+            res = dict(T=np.asarray(T_grid, dtype=np.float64), **out,
+                       Tc_fit=Tc_fit, w0=w0, iso_x=iso_x, iso_s=iso_s,
+                       isobar_P_GPa=np.float64(P),
+                       isobar="model")
+            target = out_dir / f"P{int(P)}GPa"
+            target.mkdir(parents=True, exist_ok=True)
+            np.savez(target / "phase_diagram.npz", **res)
+            written.append(res)
     return written
 
 
-def bulk_hessian(model, rho: np.ndarray, T: float, dtype) -> np.ndarray:
+#: What reads ``W_hat(0)`` in :func:`bulk_hessian`, named in its refusal.
+_HESSIAN_W0 = "the bulk Hessian (and the stability map)"
+
+
+def bulk_hessian(model, rho: np.ndarray, T: float, dtype, *,
+                 w0: Optional[torch.Tensor] = None) -> np.ndarray:
     """``H_tot(0) = sym(d2 f_loc / d rho2) + W_hat(0)`` per state, ``(P, n, n)`` float64, evaluated in ``dtype``.
 
     ``model``: a pair-kernel functional. ``rho``: uniform states, ``(P, n)``. ``T``: temperatures (K).
-    ``dtype``: the torch dtype the Hessian is evaluated in."""
+    ``dtype``: the torch dtype the Hessian is evaluated in. ``w0``: the model's ``W_hat(0)`` in ``dtype``
+    when the caller holds it (the stability map hands its value to every row); ``None`` reads the held
+    one (:func:`_w_hat_zero`)."""
     r = torch.as_tensor(rho, dtype=dtype).requires_grad_(True)
     kBT = model.kB * torch.as_tensor(np.full(r.shape[0], float(T)), dtype=dtype)
     with torch.enable_grad():
@@ -774,14 +910,44 @@ def bulk_hessian(model, rho: np.ndarray, T: float, dtype) -> np.ndarray:
                                              retain_graph=True)[0]
                          for i in range(r.shape[1])], dim=1)
     H = 0.5 * (H + H.transpose(1, 2))
-    w0 = _w_hat_zero(model, dtype, "the bulk Hessian (and the stability map)")
+    if w0 is None:
+        w0 = _w_hat_zero(model, dtype, _HESSIAN_W0)
     return (H + w0).detach().double().numpy()
+
+
+def _stability_path(payload, task) -> np.ndarray:
+    """The solved isobar ``n(x)`` of one ``(P, T)`` row of the stability map, in the model's float64."""
+    model, kw = payload
+    P, T, manifold = task
+    s = isobar_scale(model, float(P), kw["x"], float(T),
+                     manifold=manifold, pressure_unit=kw["unit"],
+                     poly_degree=kw["degree"], n_species=kw["n_species"],
+                     w0=kw["w_hat0"], **kw["isobar"])
+    return manifold_density(manifold, kw["x"], float(T), poly_degree=kw["degree"]) * s
+
+
+def _stability_row(payload, task) -> tuple:
+    """``(lambda_min, Gamma)`` of ``H_tot(0)`` at the finite points ``m`` of one solved isobar ``n``."""
+    model, kw = payload
+    T, n, m = task
+    x, dtype = kw["x"], kw["dtype"]
+    x0 = 1.0 - x[m]                  # channel-0 fraction; x is channel 1's
+    rho = np.stack([x0 * n[m], (1 - x0) * n[m]], -1)
+    H = bulk_hessian(model, rho, float(T), dtype, w0=kw["w_hat0"])
+    lam = np.linalg.eigvalsh(H)[:, 0]
+    x1 = 1.0 - x0
+    z = np.stack([x1, -(1.0 - x1)], -1)
+    y = np.linalg.solve(H, z[..., None])[..., 0]
+    scc0 = (model.kB * np.full(int(m.sum()), float(T))
+            * (z * y).sum(-1) / n[m])
+    return lam, x0 * (1 - x0) / scc0
 
 
 def _stability_map(model, system: System, pressures: Sequence[float],
                    T_grid: np.ndarray, declared: Mapping[str, Any],
-                   out_dir: Path) -> Path:
-    """``lambda_min(H_tot(0))`` and ``Gamma = x0 x1 / S_cc(0)`` on each model isobar, one file."""
+                   out_dir: Path, *, workers: int = 1) -> Path:
+    """``lambda_min(H_tot(0))`` and ``Gamma = x0 x1 / S_cc(0)`` on each model isobar, one file; the isobars,
+    then the Hessians, over ``workers`` processes."""
     if system.n_species != 2:
         raise NotImplementedError(
             "the stability map walks one composition axis; it needs two "
@@ -798,37 +964,34 @@ def _stability_map(model, system: System, pressures: Sequence[float],
     degree = int(_need(declared, "poly_degree"))
 
     # every isobar first, in the model's own float64
-    paths = {}
-    for P in pressures:
-        for T in T_grid:
-            s = isobar_scale(model, float(P), x, float(T),
-                             manifold=by_pressure[float(P)], pressure_unit=unit,
-                             poly_degree=degree, n_species=system.n_species,
-                             **isobar)
-            paths[(float(P), float(T))] = manifold_density(
-                by_pressure[float(P)], x, float(T), poly_degree=degree) * s
+    keys = [(float(P), float(T)) for P in pressures for T in T_grid]
+    kw = dict(x=x, unit=unit, degree=degree, isobar=isobar, n_species=system.n_species,
+              w_hat0=_isobar_w_hat0(model, isobar) if keys else None)
+    solved = _parallel.map_rows(_stability_path, (model, kw),
+                                [(P, T, by_pressure[P]) for P, T in keys], workers=workers)
+    paths = dict(zip(keys, solved))
 
     # a copy: casting every buffer to `dtype` and back would lose the float64 ones for later stages
     model = copy.deepcopy(model).to(dtype)
     out = {"T": np.asarray(T_grid, dtype=np.float64), "x_int": x}
-    for P in pressures:
-        lam = np.full((len(T_grid), len(x)), np.nan)
-        gam = np.full((len(T_grid), len(x)), np.nan)
+    rows, tasks = [], []
+    for pi, P in enumerate(pressures):
         for i, T in enumerate(T_grid):
             n = paths[(float(P), float(T))]
             m = np.isfinite(n)
             if int(m.sum()) < min_points:
                 continue
-            x0 = 1.0 - x[m]                  # channel-0 fraction; x is channel 1's
-            rho = np.stack([x0 * n[m], (1 - x0) * n[m]], -1)
-            H = bulk_hessian(model, rho, float(T), dtype)
-            lam[i, m] = np.linalg.eigvalsh(H)[:, 0]
-            x1 = 1.0 - x0
-            z = np.stack([x1, -(1.0 - x1)], -1)
-            y = np.linalg.solve(H, z[..., None])[..., 0]
-            scc0 = (model.kB * np.full(int(m.sum()), float(T))
-                    * (z * y).sum(-1) / n[m])
-            gam[i, m] = x0 * (1 - x0) / scc0
+            rows.append((pi, i, m))
+            tasks.append((T, n, m))
+    w_hat0 = _w_hat_zero(model, dtype, _HESSIAN_W0) if tasks else None   # the copy's, in `dtype`
+    done = iter(_parallel.map_rows(_stability_row, (model, dict(x=x, dtype=dtype, w_hat0=w_hat0)), tasks,
+                                   workers=workers))
+    for pi, P in enumerate(pressures):
+        lam = np.full((len(T_grid), len(x)), np.nan)
+        gam = np.full((len(T_grid), len(x)), np.nan)
+        for row_pi, i, m in rows:
+            if row_pi == pi:
+                lam[i, m], gam[i, m] = next(done)
         out[f"lam_P{int(P)}"] = lam
         out[f"Gamma_P{int(P)}"] = gam
     path = out_dir / "stability_map.npz"
@@ -904,7 +1067,7 @@ def _write_summary(path: Path, rows: list) -> None:
 def run(system: System, ckpt: Any, *, stages: Sequence[str],
         out: Optional[Path] = None, pressures: Sequence[float] = (),
         T_grid: Optional[Sequence[float]] = None, override_declared: bool = False,
-        **declared: Any) -> Path:
+        workers: Optional[int] = None, **declared: Any) -> Path:
     """Diagnose one checkpoint into ``<out>/<md5[:12]>``; returns that directory.
 
     ``stages`` required, from :data:`STAGES`; every other keyword is declared and recorded in
@@ -914,8 +1077,13 @@ def run(system: System, ckpt: Any, *, stages: Sequence[str],
     ``stages``: the stages to run. ``out``: the parent directory; ``None`` is the farm's ``diagnose/``.
     ``pressures``: the isobars, in the manifolds' pressure unit (GPa for the shipped systems).
     ``T_grid``: the temperatures (K). ``override_declared``: as :func:`request_T_grid`.
+    ``workers``: processes for the independent rows of ``phase_diagram``, ``stability_map`` and
+    ``dome`` (:mod:`.parallel`); ``None`` reads the site fact ``diagnose_workers``
+    (``AIPF_DIAGNOSE_WORKERS``), default 1 (serial). Every output is the serial one-thread run's, bit
+    for bit; it is not recorded in ``MANIFEST.json``.
     ``declared``: the system's ``defaults["diagnose"]`` keywords, forwarded to the stages."""
     check_diagnosable(system)
+    workers = _parallel.worker_count(workers)
     bad = sorted(set(stages) - set(STAGES))
     if bad:
         raise ValueError(f"unknown stage(s) {bad}; one of {STAGES}")
@@ -939,7 +1107,7 @@ def run(system: System, ckpt: Any, *, stages: Sequence[str],
     if "phase_diagram" in stages:
         results = _phase_diagram(model, system, pressures,
                                  np.asarray(T_grid, dtype=np.float64),
-                                 declared, out_dir)
+                                 declared, out_dir, workers=workers)
         written["phase_diagram"] = [f"P{int(P)}GPa/phase_diagram.npz"
                                     for P in pressures]
         rows = _summary_rows(pressures, results)
@@ -950,7 +1118,7 @@ def run(system: System, ckpt: Any, *, stages: Sequence[str],
     if "stability_map" in stages:
         _stability_map(model, system, pressures,
                        np.asarray(T_grid, dtype=np.float64), declared,
-                       out_dir)
+                       out_dir, workers=workers)
         written["stability_map"] = "stability_map.npz"
 
     if "one_field_phase_diagram" in stages:
@@ -958,7 +1126,7 @@ def run(system: System, ckpt: Any, *, stages: Sequence[str],
         written["one_field_phase_diagram"] = "one_field_phase_diagram.npz"
 
     if "dome" in stages or "tc" in stages:
-        scan = _dome_scan(model, system, declared, out_dir)
+        scan = _dome_scan(model, system, declared, out_dir, workers=workers)
         written["dome"] = "dome_Pgrid.npz"
         if "tc" in stages:
             (out_dir / "tc.json").write_text(json.dumps({

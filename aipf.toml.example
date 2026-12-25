@@ -44,6 +44,9 @@ experiments = "experiments"
 # CPU cores and memory per job, when the queue's defaults are too small. AIPF_PBS_NCPUS, AIPF_PBS_MEM
 # pbs_ncpus = 16
 # pbs_mem = "110gb"
+# The processes aipf diagnose spreads its temperature and pressure rows over (1, serial, when unset;
+# --workers wins). AIPF_DIAGNOSE_WORKERS
+# diagnose_workers = 4
 
 # The ML-IAP potential per system (AIPF_MACE_POTENTIAL_FEB, ...), as [paths.raw] does for raw roots.
 # [site.mace_potential]

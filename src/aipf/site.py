@@ -1,8 +1,11 @@
 """Site facts: the programs, files and batch settings on this machine a command needs, resolved in one place.
 Each is looked up at call time: the variable in ``FACTS``, then ``[site] <name>`` in ``aipf.toml``, else
-``None``; ``Site.load().require(...)`` refuses once, listing every missing fact and how to set it."""
+``None``; ``Site.load().require(...)`` refuses once, listing every missing fact and how to set it.
+:func:`child_threads` sets the thread counts the processes this one starts begin with."""
 from __future__ import annotations
 
+import os
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -20,15 +23,16 @@ FACTS = {  # fact (also its key under [site]) -> the variable that sets it
     "pbs_gpus": "AIPF_PBS_GPUS",  # GPUs a --pbs job asks for
     "pbs_ncpus": "AIPF_PBS_NCPUS",  # CPU cores a --pbs job asks for (optional; the server's default otherwise)
     "pbs_mem": "AIPF_PBS_MEM",  # memory a --pbs job asks for, in the server's spelling (optional)
+    "diagnose_workers": "AIPF_DIAGNOSE_WORKERS",  # processes aipf diagnose spreads its rows over (optional)
 }
 
 #: Facts that are values rather than files, and the type each is read as.
 VALUES = {"pbs_queue": str, "pbs_project": str, "pbs_walltime_h": float, "pbs_gpus": int,
-          "pbs_ncpus": int, "pbs_mem": str}
+          "pbs_ncpus": int, "pbs_mem": str, "diagnose_workers": int}
 
 #: What ``require`` shows as the value of a fact in its remedy line (a file otherwise).
 _EXAMPLE = {"pbs_queue": '"<queue>"', "pbs_project": '"<project code>"', "pbs_walltime_h": "24",
-            "pbs_gpus": "1", "pbs_ncpus": "16", "pbs_mem": '"110gb"'}
+            "pbs_gpus": "1", "pbs_ncpus": "16", "pbs_mem": '"110gb"', "diagnose_workers": "4"}
 _A_FILE = '"/path"'
 
 
@@ -65,6 +69,36 @@ def _read(name: str):
                                        f"in {paths._where_config()}") from None
 
 
+def fact(name: str):
+    """One fact as :meth:`Site.load` reads it, without reading the others; ``ValueError`` for an unknown name."""
+    if name not in FACTS:
+        raise ValueError(f"unknown site fact {name!r}; the facts are {sorted(FACTS)}")
+    return _read(name)
+
+
+#: The variables that size the OpenMP and BLAS thread pools of a process when its libraries load.
+THREAD_VARIABLES = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                    "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
+
+
+@contextmanager
+def child_threads(count: int):
+    """While open, a process started from this one begins with ``count`` OpenMP and BLAS threads: every
+    variable of :data:`THREAD_VARIABLES` is set to ``count``, then restored (or removed) on exit. The pools of
+    this process, sized when its libraries loaded, keep their size."""
+    saved = {name: os.environ.get(name) for name in THREAD_VARIABLES}
+    for name in THREAD_VARIABLES:
+        os.environ[name] = str(int(count))
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 @dataclass(frozen=True)
 class Site:
     lammps: Path | None = None
@@ -78,6 +112,7 @@ class Site:
     pbs_gpus: int | None = None
     pbs_ncpus: int | None = None
     pbs_mem: str | None = None
+    diagnose_workers: int | None = None
 
     @classmethod
     def load(cls) -> "Site":

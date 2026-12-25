@@ -64,6 +64,7 @@ declares one). The published checkpoints are tracked files,
 | `pbs_walltime_h` | `AIPF_PBS_WALLTIME_H` | a job's wall-clock limit in hours (number); `--walltime-h` wins |
 | `pbs_ncpus` | `AIPF_PBS_NCPUS` | CPU cores a job asks for (integer, optional) |
 | `pbs_mem` | `AIPF_PBS_MEM` | memory a job asks for, in the server's spelling, e.g. `"110gb"` (optional) |
+| `diagnose_workers` | `AIPF_DIAGNOSE_WORKERS` | processes `aipf diagnose` spreads its rows over (integer, optional; 1, serial, when unset); `--workers` wins |
 
 `mace_potential` may also be declared per system, and the per-system value wins:
 `AIPF_MACE_POTENTIAL_<SYSTEM>`, or a table
@@ -203,12 +204,16 @@ with `--anchors declared`, and a model whose number of axes the projection or th
     aipf diagnose --system S --ckpt {FILE|published} --stage STAGE [--stage ...]
                   [--variant NAME] [--out DIR] [--pressure P]...
                   [--T-grid LO,HI,STEP | --T-grid-n LO,HI,N] [--override-declared]
+                  [--workers N]
 
 `--stage` is one of `phase_diagram`, `dome`, `tc`, `kappa`, `stability_map`,
 `one_field_phase_diagram`, repeatable, at least one. `--ckpt published` is the system's tracked
 checkpoint, digest-verified. `--T-grid` is inclusive (`np.arange(LO, HI + 1e-9, STEP)`), `--T-grid-n`
 is `np.linspace(LO, HI, N)`. The output is `<out>/<md5[:12]>/`, default `<data>/<system>/diagnose/`,
-and the command prints it. See [diagnose.md](diagnose.md).
+and the command prints it. `--workers N` spreads the independent temperature and pressure rows of
+`phase_diagram`, `stability_map` and `dome` over N processes (default: the site fact
+`diagnose_workers`, else 1); every output equals the serial one-thread run's, bit for bit. See
+[diagnose.md](diagnose.md#workers).
 
 ## aipf rollout
 

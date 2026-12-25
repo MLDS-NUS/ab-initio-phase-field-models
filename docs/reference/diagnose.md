@@ -5,7 +5,7 @@ functional (float64) and run the stages asked for. Every threshold and grid a st
 declared in the system's `defaults["diagnose"]`; nothing in the driver has a default.
 
     run(system, ckpt, *, stages, out=None, pressures=(), T_grid=None, override_declared=False,
-        **declared) -> Path
+        workers=None, **declared) -> Path
 
 `ckpt` is a file path or the system's `Checkpoint` (digest-verified). `declared` is the system's
 `defaults["diagnose"]` block, forwarded unchanged. The output directory is
@@ -39,6 +39,28 @@ A stage asked for without what it needs is refused before the checkpoint is load
 | `kappa.json` | `kappa_eff`, an `n x n` matrix ([functional.md](functional.md#nonlocal_kernel)) |
 | `one_field_phase_diagram.npz` | `mu_roots`: `T`, `binodal_L`, `binodal_R`, `spinodal_L`, `spinodal_R`, `Tc_exact`, `mu_w0`, `ising_T_max`, `ising_B`, `ising_T_c`, `ising_beta`. `bulk_minima`: `T_grid`, `binodal_lo`, `binodal_hi`, `spinodal_lo`, `spinodal_hi`, `Tc` |
 
+## Workers
+
+The rows of `phase_diagram` and `stability_map` (one per pressure and temperature) and of `dome` (one
+per pressure) do not depend on each other. `workers` (`--workers N`; default the site fact
+`diagnose_workers`, `AIPF_DIAGNOSE_WORKERS` or `[site] diagnose_workers` in `aipf.toml`, else 1) runs
+the first row in the calling process on one torch thread and the rest in N spawned processes, each
+started with one OpenMP and BLAS thread (`aipf.site.child_threads`) and one torch thread, and
+collects the rows in the serial order (`aipf.diagnose.parallel.iter_rows`). Each row evaluates the
+same operations on the same inputs as the serial loop, so every array equals the serial run's under
+one thread (`OMP_NUM_THREADS=1`) bit for bit; a serial run on several threads can differ from both in
+the last bit. `phase_diagram` writes each pressure's file as soon as that pressure's rows are in, as
+the serial loop does; a row that raises cancels the rows not yet started. The calling process sets
+one torch thread only while it evaluates its own row, and the thread variables only while it hands the
+rows to the pool; the code reading the rows runs under its own settings, and the workers leave once
+the last row is done, so an iterator its caller abandons without closing holds neither. `W(0)` is
+evaluated once in the calling process and handed to every row with the model (see
+[the isobar](#the-isobar)); a worker never evaluates it. `MANIFEST.json` does not record the count.
+Each worker costs a process start and a copy of the model, a few seconds; `kappa` and
+`one_field_phase_diagram` take seconds and run serially. The workers are started with `spawn`, which
+imports the calling script again: a script that calls `run(..., workers=N)` keeps its work under
+`if __name__ == "__main__":`.
+
 ## Temperature grids
 
 A grid is `(lo, hi, step)` or `{"lo", "hi", "step"}` (`np.arange(lo, hi + 1e-9, step)`), or
@@ -52,12 +74,17 @@ gives a density `n_manifold(x, T)` at the manifold's pressure; the stage finds t
 `P_model(s n_manifold(x), T) = P`, so `n(x) = s(x) n_manifold(x)`, and builds
 `g(x) = (f + P) / n`, whose lower convex hull gives the coexisting compositions.
 
-`model_pressure(model, rho, T, *, route)`: `route` is `protocol` (the model's own pressure,
+`model_pressure(model, rho, T, *, route, w0=None)`: `route` is `protocol` (the model's own pressure,
 `aipf.train.pressure.pressure_from_model`) or `closed_form` (`mu_local . rho - f_local + (1/2)
-rho^T W(0) rho`, pair-kernel functionals).
+rho^T W(0) rho`, pair-kernel functionals). `W(0)` reads the kernel alone: it is evaluated once per
+kernel, kernel weights (the bytes, dtype and device of every parameter and buffer) and dtype, without
+autograd and on one torch thread, and held, so a changed weight, a loaded state or a move to another
+device evaluates it again. `phase_diagram`, `dome` and `stability_map` read it once and pass it to every
+row as `w0` (the stability map's Hessian `W(0)` too, in `hessian_dtype`); `w0=None` reads the held
+value. A row reads the value it would evaluate itself on one thread.
 
     isobar_scale(model, P, x, T, *, manifold, pressure_unit, poly_degree, s_lo, s_hi, n_scan,
-                 n_iter, n_species, pressure_route) -> s(x)
+                 n_iter, n_species, pressure_route, w0=None) -> s(x)
 
 | parameter | meaning |
 |---|---|
@@ -73,6 +100,7 @@ rho^T W(0) rho`, pair-kernel functionals).
 | `n_iter` | bisection steps after the scan |
 | `n_species` | the channel count (two) |
 | `pressure_route` | `protocol` or `closed_form` |
+| `w0` | `closed_form` only: the model's float64 `W(0)` when the caller holds it; `None` reads the held one |
 
 NaN where the window holds no rising root (no mechanically stable state). Of several roots, a rising
 one nearest the manifold wins.
@@ -83,11 +111,11 @@ one nearest the manifold wins.
 
     binodal_on_isobar(model, P, T, x, *, manifold, pressure_unit, poly_degree, s_lo, s_hi, n_scan,
                       n_iter, min_path_points, min_tie_gap, central_lo_max, central_width_max,
-                      n_species, pressure_route) -> (x_lo, x_hi, max|s - 1|)
+                      n_species, pressure_route, w0=None) -> (x_lo, x_hi, max|s - 1|)
 
 | parameter | meaning |
 |---|---|
-| `model`, `P`, `T`, `x`, `manifold`, `pressure_unit`, `poly_degree`, `s_lo`, `s_hi`, `n_scan`, `n_iter`, `n_species`, `pressure_route` | as `isobar_scale` |
+| `model`, `P`, `T`, `x`, `manifold`, `pressure_unit`, `poly_degree`, `s_lo`, `s_hi`, `n_scan`, `n_iter`, `n_species`, `pressure_route`, `w0` | as `isobar_scale` |
 | `min_path_points` | solved points below which the isobar gives no binodal |
 | `min_tie_gap` | the narrowest composition gap a lower-hull facet must span to count as a tie |
 | `central_lo_max` | a central tie's left end lies below this fraction |
