@@ -1,17 +1,16 @@
 """``n_gpus`` (and ``cell_chunk``) of :func:`aipf.rollout.speedup.rollout_speedup` and :class:`SpeedUpSPDE`.
 
-On the CPU: the arguments are checked; ``n_gpus=1`` is the one-GPU engine; ``cell_chunk="auto"`` chunks one box
-exactly where the estimate of its unchunked run exceeds the share of the GPU's total memory (several model
-shapes, one GPU and two, batches, the CPU, runs that cannot be chunked), reads the total memory and never the
-free memory, and records why; an int ``cell_chunk`` runs one box through the slab loop in this process, bit
-for bit the engine where the chunk holds every cell and the projection is the floor, at round-off with smaller
-chunks; what a split box does not run is refused before any process starts;
-a model that does not pickle is refused with the reason; and inside a process group (two gloo processes, as
-``torchrun`` would start them) a split box agrees with one process, and split rows with their blocks run alone.
-On one GPU: ``"auto"`` on a GPU said to be small chunks the box (into single planes), bit for bit the same chunk
-given as an int, and the unchunked slab loop where the cell kernels run (at round-off where the model's own
-functions do), at round-off the engine. On two GPUs: the same through the worker processes
-``n_gpus=2`` starts."""
+On the CPU: the arguments are checked; ``n_gpus=1`` is the one-GPU engine; ``cell_chunk="auto"`` chunks one box exactly
+where the estimate of its unchunked run exceeds the share of the GPU's total memory (several model shapes, one GPU and
+two, batches, the CPU; a run that cannot be chunked raises), reads the total memory and never the free memory, and
+records why; an int ``cell_chunk`` runs one box through the slab loop in this process, bit for bit the engine where the
+chunk holds every cell, the projection is the floor and the grid is one where the chunked box's per-channel transforms
+round as the engine's batched ones, at round-off with smaller chunks; what a split box does not run is refused before
+any process starts; a model that does not pickle is refused with the reason; and inside a process group (two gloo
+processes, as ``torchrun`` would start them) a split box agrees with one process, and split rows with their blocks run
+alone. On one GPU: ``"auto"`` on a GPU said to be small chunks the box (into single planes), bit for bit the same chunk
+given as an int, and the unchunked slab loop where the cell kernels run (at round-off where the model's own functions
+do), at round-off the engine. On two GPUs: the same through the worker processes ``n_gpus=2`` starts."""
 from __future__ import annotations
 
 import math
@@ -104,11 +103,12 @@ def test_auto_chunks_one_box_exactly_where_its_estimate_exceeds_the_share(n, wid
     assert auto_cell_chunk(model, (edge + 1,) * 3, n, 1, 1, H200) == (chunk, rec)
     # two GPUs: each holds a slab, which fits
     assert auto_cell_chunk(model, (edge + 1,) * 3, n, 1, 2, H200)[0] is None
-    # a batch is never chunked; nor a run that cannot be; nor off CUDA
+    # a batch is never chunked, nor off CUDA; a run that cannot be raises, naming cell_chunk
     rows, rec = auto_cell_chunk(model, (edge,) * 3, n, 2, 1, H200)
     assert rows is None and "batch" in rec["cell_chunk_why"]
-    refused, rec = auto_cell_chunk(model, (edge + 1,) * 3, n, 1, 1, H200, refusal="no chunks here")
-    assert refused is None and rec["cell_chunk_why"].endswith("no chunks here")
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="cannot be chunked: no chunks here.*cell_chunk=None"):
+        auto_cell_chunk(model, (edge + 1,) * 3, n, 1, 1, H200, refusal="no chunks here")
+    assert auto_cell_chunk(model, (edge,) * 3, n, 1, 1, H200, refusal="no chunks here")[0] is None
     assert auto_cell_chunk(model, (edge + 1,) * 3, n, 1, 1, None)[0] is None
     # a smaller GPU takes smaller chunks, whose activations stay within their share
     small = auto_cell_chunk(model, (edge,) * 3, n, 1, 1, 2 ** 30)[0]
@@ -149,8 +149,8 @@ def test_auto_reads_the_total_memory_of_the_devices_never_the_free_memory(monkey
     chunk, rec = e._resolve_cell_chunk(h0, [big, small])           # the smallest GPU decides
     assert chunk is not None and rec["memory_total"] == 10 ** 4
     assert e._resolve_cell_chunk(h0, [big, small]) == (chunk, rec)
-    chunk, rec = SpeedUpSPDE(model, rhs="model", **kw)._resolve_cell_chunk(h0, [small])
-    assert chunk is None and "rhs='model'" in rec["cell_chunk_why"]
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="rhs='model'.*cell_chunk=None"):
+        SpeedUpSPDE(model, rhs="model", **kw)._resolve_cell_chunk(h0, [small])
     assert SpeedUpSPDE(model, cell_chunk=None, **kw)._resolve_cell_chunk(h0, [small]) == (
         None, {"cell_chunk": None, "cell_chunk_why": "given: None, never chunked"})
     assert SpeedUpSPDE(model, cell_chunk=64, **kw)._resolve_cell_chunk(h0, [big]) == (

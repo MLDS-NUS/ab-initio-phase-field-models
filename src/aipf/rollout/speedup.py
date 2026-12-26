@@ -17,6 +17,15 @@ dimensions (``depth``). What changes is only how a step is executed:
   ``"bound"``'s finiteness checks, a failed Cholesky factor of the noise, a singular operator) are kept on
   the device and raised at the next saved frame with ``rollout_imex``'s message, naming the row and step.
   The projection's early exit is a per-row mask: a row that is admissible keeps its state bit for bit.
+* **The projection's exit.** A step ends after the state projection's first admissibility test, and the host
+  reads one flag, whether a row failed that test (one small copy and one wait per step), before it runs the rest
+  of the projection (with a graph, a graph of its own), only where a row failed it. As an admissible row keeps its
+  state in every pass, skipping the rest changes no bit, and where a row failed the same operations run: the frames
+  are those of a step that runs every pass, bit for bit. Where no row fails (every cell inside the trust domain or
+  above the floor) the step saves the rest of the projection; where one fails in every step it costs the wait (on
+  an H200, 0.8-4.6% of a step for H/He at 24^3 with 1 to 36 rows from a state that leaves the domain in every step).
+  ``info["projection_exit"]`` is ``True`` (``None`` without a projection, the floor at ``state_clamp <= 0``) and
+  ``info["projection_steps"]`` the number of steps in which a row failed the first test.
 * **The bound refresh on the device.** ``m_stab="bound"`` with ``refresh_every`` recomputes, every refresh
   and per row, the largest generalised eigenvalue of every cell's mobility against ``M(rho_bar)``. The
   ``"batched"`` path (``bound_eig``) does this for all rows at once with a Jacobi eigenvalue solve in
@@ -43,7 +52,8 @@ dimensions (``depth``). What changes is only how a step is executed:
   a forced ``"fused"`` is checked against the forward on the initial state. The spectral part
   is :class:`FusedDrift`, which needs only ``rfft`` / ``irfft`` from its operator set.
 * **Graphs.** ``graph="auto"`` captures one CUDA graph per kind of step (with and without a batched
-  refresh) on a CUDA device and replays it; a capture that fails is reported in :attr:`SpeedUpSPDE.info`
+  refresh; with the projection's exit two, the step and the rest of the projection) on a CUDA device and replays
+  it; a capture that fails is reported in :attr:`SpeedUpSPDE.info`
   and the same step runs uncaptured. A step that waits on the host (a model function that reads a tensor
   back) cannot be captured; the last warm-up step of each kind before the capture runs with ``torch``'s sync
   debug mode set to ``"error"`` (and put back after), so that most such steps are found there, before a failed
@@ -78,7 +88,11 @@ dimensions (``depth``). What changes is only how a step is executed:
   fewer rows), as any chunk can on the CPU. On one GPU, though, a chunked box runs the slab loop instead of
   the engine, which agrees with the engine at float32 round-off (at most 2.8e-7 relative over those five
   steps). ``info["cell_chunk"]`` is the chunk used and ``info["cell_chunk_why"]`` why, with the estimate
-  (``memory_estimate``) and the GPU's ``memory_total``.
+  (``memory_estimate``) and the GPU's ``memory_total``. A box that ``"auto"`` would chunk but whose options the
+  slab loop does not run (``rhs="model"``, ``graph=True``, ``cell_fn="compile"``, the batched bound refresh, or a
+  model whose drift the fused right-hand side is not) raises :class:`torch.cuda.OutOfMemoryError` before
+  anything runs, naming ``cell_chunk``: change the option, or give ``cell_chunk=None`` to run the box whole
+  anyway.
 
 The per-cell function of the fused path is a hook, ``cell_fn(rho, kBT, T) -> (mu_loc, M_or_None)``: ``rho``
 ``(B, n, *grid)`` real, channel second, contiguous; ``kBT`` and ``T`` ``(B,)``; ``mu_loc`` what
@@ -109,7 +123,16 @@ The check runs the fused right-hand side with the chosen function once on the in
 model's forward, to 1e-4 of the largest drift in float32 (1e-10 in float64). It is a sanity check that
 catches a wrong function, not a proof that the scheme is unchanged: a relative change of a few 1e-5 in
 ``mu`` passes it, and it does not reach the ``clamp_rho`` branch where the initial density lies above the
-floor. That the kernel computes the model's functions rests on the cell kernels' own unit tests.
+floor. That the kernel computes the model's functions rests on the cell kernels' own unit tests. Above
+:data:`SETUP_CHECK_MAX_CELLS` cells (rows times the cells of a box) the check is bounded in memory, as the
+model's forward on the whole batch can take more than the steps do: the chosen function's ``mu_loc`` and ``M``
+against the model's own ``f_local.mu_pointwise`` and ``mobility`` on every cell of the initial state, in runs of
+whole ``x`` planes of at most that many cells, each run handed its cells of the fields, to the same relative
+tolerance per output (skipped for the model's own functions, which it would compare with themselves); then the
+fused right-hand side against the forward on a crop of the initial state, its first :data:`SETUP_CHECK_CROP`
+cells along each axis (the whole axis where it is shorter) at the same spacing, every row, with the crop of each
+field. ``info["setup_check"]`` is ``"whole"`` or ``"cells+crop"`` (``None`` on the model's right-hand side,
+which has no check).
 
 ``precision`` sets the arithmetic of the per-cell matrix products (:data:`PRECISION_MODES`). The default
 ``"fp32"`` is IEEE multiply-add at the run's dtype and leaves everything above unchanged. The dtype is not an
@@ -129,7 +152,8 @@ products are not offered: for some models they shift ensemble statistics by more
 between noise seeds. Both modes need the fused path and the kernel (``cell_fn`` ``"auto"`` or ``"kernel"``,
 a float32 state on CUDA). On the initial state the model's own functions pass the drift check above, and the
 kernel's ``mu_loc`` and ``M`` must agree with theirs within :data:`PRECISION_CHECK_RTOL` of that mode
-(relative to the largest value). ``info["precision"]`` records the mode, ``info["dtype"]`` the run's dtype
+(relative to the largest value), compared on the whole initial state, or above :data:`SETUP_CHECK_MAX_CELLS`
+on the drift check's crop. ``info["precision"]`` records the mode, ``info["dtype"]`` the run's dtype
 (``"fp32"`` or ``"fp64"``), ``info["cell_fn_check"]`` that agreement.
 
 Whatever ``precision``, TF32 is off for the run: the products left to cuBLAS and cuDNN (the model's networks
@@ -182,7 +206,7 @@ from aipf.solve.precision import working_dtypes
 from aipf.solve.projection import STATE_PROJ_ITERS, check_state_projection
 from aipf.solve.trust_domain import in_domain
 from aipf.spectral import (CHANNEL_LAST, CHANNEL_SECOND, DC, FLUX_EINSUM, MATRIX_LAST,
-                           exact_mode_indices, k_squared, model_ndim)
+                           exact_mode_indices, half_spectrum_grid, k_squared, model_ndim)
 
 from . import cell_matrix
 from . import imex as _imex
@@ -191,7 +215,7 @@ from .noise import NOISE_EVAL_FRAC, check_noise_eval
 __all__ = ["SpeedUpSPDE", "FusedDrift", "rollout_speedup", "RHS_MODES", "BOUND_EIG_MODES", "CELL_FN_MODES", "EIG_METHODS",
            "CELL_KERNEL_MAX_WORK", "cell_work", "largest_eigenvalue", "jacobi_largest", "CELL_CHUNK_MODES",
            "AUTO_CHUNK_MEMORY_SHARE", "AUTO_CELL_CHUNK", "RUN_BYTES_PER_CELL", "auto_cell_chunk",
-           "PRECISION_MODES"]
+           "PRECISION_MODES", "SETUP_CHECK_MAX_CELLS", "SETUP_CHECK_CROP"]
 
 _LOG = logging.getLogger(__name__)
 
@@ -240,6 +264,20 @@ _KERNEL_MATMUL = {"fp32": "ieee", "tf32x3": "tf32x3", "fp16": "fp16"}
 #: Relative agreement the fused right-hand side must reach with the model's forward on the initial state (one
 #: evaluation, relative to the largest drift): a sanity check that catches a wrong per-cell function.
 FUSED_CHECK_RTOL = {torch.float32: 1e-4, torch.float64: 1e-10}
+
+#: Above this many cells (rows times the cells of a box) the check of the fused right-hand side is bounded in
+#: memory: the per-cell function against the model's own functions on every cell, in runs of whole ``x`` planes
+#: of at most this many cells, and the drift against the model's forward on a crop (:data:`SETUP_CHECK_CROP`).
+#: At or below it the drift is checked on the whole batch.
+SETUP_CHECK_MAX_CELLS = 2 ** 23
+
+#: The crop of the bounded drift check: the first this many cells along each axis (the whole axis where it is
+#: shorter), at the box's spacing.
+SETUP_CHECK_CROP = 32
+
+#: Test hook: ``True`` or ``False`` forces the state projection's exit on or off where the run has a projection
+#: (``None``: on).
+_FORCE_PROJECTION_EXIT: Optional[bool] = None
 
 #: Jacobi sweeps of the batched eigenvalue solve, per matrix size (``n = 2`` is exact after one rotation).
 _JACOBI_SWEEPS = {1: 0, 2: 1}
@@ -737,10 +775,11 @@ def auto_cell_chunk(model, grid: Sequence[int], n: int, B: int, n_gpus: int, tot
     of the box on each of ``n_gpus``, a block of rows of a batch on each) is at most
     :data:`AUTO_CHUNK_MEMORY_SHARE` of ``total_memory``. Above it one box is chunked, in
     :data:`AUTO_CELL_CHUNK` cells or fewer (:data:`AUTO_CHUNK_NET_SHARE`); a batch of several boxes is not
-    (its rows run unchunked), nor a run whose options a chunked box does not take (``refusal``, why). Off a
-    CUDA device (``total_memory`` ``None``) nothing is chunked. Chunks bound only the networks' activations: where
-    the chunked run's own estimate (the slab loop's whole-box arrays and one chunk's activations,
-    ``memory_estimate_chunked``) is above the share too, the box is still chunked, with a
+    (its rows run unchunked); a run whose options a chunked box does not take (``refusal``, why) raises
+    :class:`torch.cuda.OutOfMemoryError`, which names the option and ``cell_chunk=None``, the way to run the box
+    whole anyway. Off a CUDA device (``total_memory`` ``None``) nothing is chunked. Chunks bound only the
+    networks' activations: where the chunked run's own estimate (the slab loop's whole-box arrays and one chunk's
+    activations, ``memory_estimate_chunked``) is above the share too, the box is still chunked, with a
     :class:`RuntimeWarning` and a note in the reason that names an ``n_gpus`` to split it over. ``record`` holds
     ``cell_chunk``, the reason (``cell_chunk_why``), the estimate in bytes (``memory_estimate``),
     ``memory_total``, ``memory_share`` and ``cell_activations``."""
@@ -766,8 +805,10 @@ def auto_cell_chunk(model, grid: Sequence[int], n: int, B: int, n_gpus: int, tot
             f"auto: {size}, above {AUTO_CHUNK_MEMORY_SHARE}, but a batch of boxes is not chunked (each "
             f"GPU runs its rows whole): run fewer boxes per call, or one box with n_gpus"), **rec}
     if refusal is not None:
-        return None, {"cell_chunk": None, "cell_chunk_why": (
-            f"auto: {size}, above {AUTO_CHUNK_MEMORY_SHARE}, but this run cannot be chunked: {refusal}"), **rec}
+        raise torch.cuda.OutOfMemoryError(
+            f"cell_chunk='auto': {size}, above {AUTO_CHUNK_MEMORY_SHARE}, so the box would run in chunks, but this "
+            f"run cannot be chunked: {refusal}. Change that option, or give cell_chunk=None to run the box whole "
+            f"anyway (it may run out of memory)")
     chunk = AUTO_CELL_CHUNK
     per_chunk_cell = RUN_BYTES_PER_CELL[where][3] * max(K, 1) * itemsize / 4
     while chunk > 1 and chunk * per_chunk_cell > AUTO_CHUNK_NET_SHARE * total_memory:
@@ -1014,6 +1055,18 @@ class _Fields:
     checksum: Dict[str, float] = field(default_factory=dict)
 
 
+@dataclass
+class _StepGraphs:
+    """The CUDA graphs of one kind of step. ``head``: the whole step, or with the projection's exit the step up to
+    the state projection's first test; then ``flag``, the 0-dim tensor ``head`` writes (``True`` where a row failed
+    the test), ``tail``, the rest of the projection, and ``pending``, the tensors ``head`` writes and ``tail`` reads
+    (kept alive for the graphs' addresses)."""
+    head: "torch.cuda.CUDAGraph"
+    flag: Optional[torch.Tensor] = None
+    tail: Optional["torch.cuda.CUDAGraph"] = None
+    pending: Optional[tuple] = None
+
+
 # ---------------------------------------------------------------------------------------------------------
 # the engine
 # ---------------------------------------------------------------------------------------------------------
@@ -1205,21 +1258,27 @@ class SpeedUpSPDE:
             row["floored"] = floored
             row["M_bar"] = M_bar
         if self.rhs == "fused":
-            mops = model._cache.ops_for(h0.shape, device)
-            mks = mops.k_axes(boxes)
-            mkmag = torch.sqrt(k_squared(mks))[:, 0]
-            from aipf.functional.nonlocal_kernel import NonlocalKernel
-            if isinstance(model, NonlocalKernel):
-                Wm = model.kernel.w_hat(mkmag, grid=mops.grid, boxes=boxes)
-            else:
-                Wm = model.kernel.w_hat(mkmag)
-            row["W_fwd"] = Wm.to(cplx)
-            masks = (mops.MX_ODD, mops.MY_ODD, getattr(mops, "MZ_ODD", None))[:ndim]
-            row["km"] = [k * msk for k, msk in zip(mks, masks)]
+            row["W_fwd"], row["km"] = self._fused_row(h0, boxes)
         if kBT_noise is not None:
             masks = (ops.MX_ODD, ops.MY_ODD, getattr(ops, "MZ_ODD", None))[:ndim]
             row["km_noise"] = [k * msk for k, msk in zip(ks, masks)]
         return row
+
+    def _fused_row(self, h0, boxes) -> tuple:
+        """``(W, km)`` of :class:`FusedDrift` for one row ``h0`` ``(1, n, *half)`` in ``boxes`` ``(1, ndim)``: the
+        kernel at the row's modes as the model's ``forward`` builds it (complex), and per axis the wavenumber times
+        the axis's odd-order Nyquist mask."""
+        model, ndim = self.model, self.ndim
+        mops = model._cache.ops_for(h0.shape, h0.device)
+        mks = mops.k_axes(boxes)
+        mkmag = torch.sqrt(k_squared(mks))[:, 0]
+        from aipf.functional.nonlocal_kernel import NonlocalKernel
+        if isinstance(model, NonlocalKernel):
+            Wm = model.kernel.w_hat(mkmag, grid=mops.grid, boxes=boxes)
+        else:
+            Wm = model.kernel.w_hat(mkmag)
+        masks = (mops.MX_ODD, mops.MY_ODD, getattr(mops, "MZ_ODD", None))[:ndim]
+        return Wm.to(self.cplx), [k * msk for k, msk in zip(mks, masks)]
 
     def _setup(self, rho_hat0, boxes, T, dt, generators):
         model, ndim = self.model, self.ndim
@@ -1609,45 +1668,66 @@ class SpeedUpSPDE:
         inside_outer_edge = (rho / self.dom_outer).sum(dim=-1) <= 1.0
         return nonneg & inside_inner_edge & inside_outer_edge
 
+    def _projects(self) -> bool:
+        """Whether the run has a state projection (the floor at ``state_clamp <= 0`` has none)."""
+        return not (self.state_proj == "floor" and float(self.state_clamp) <= 0.0)
+
     def _project(self, h):
         """``rollout_imex``'s state projection for every row, the early exit a per-row mask."""
-        sp, mr, ndim, B, n, N = self.state_proj, self.mass_restore, self.ndim, self.B, self.n, self.N
-        if sp == "floor" and float(self.state_clamp) <= 0.0:
+        if not self._projects():
             return h
-        ops = self.ops
-        grid = self.grid
+        return self._project_rest(h, [self._project_test(h)])
+
+    def _project_test(self, h):
+        """One pass's admissibility test of the state projection on ``h``: ``(rho_r, flat, inside, ok)``, the real
+        state, for the domain projection its cells by species and which of them lie inside the domain (else
+        ``None``), and ``ok`` ``(B,)``, the rows that pass."""
+        sp, mr, ndim, B, n = self.state_proj, self.mass_restore, self.ndim, self.B, self.n
+        rho_r = self.ops.irfft(h * self.N)
+        flat = inside = None
+        if sp == "domain":
+            flat = rho_r.permute(*CHANNEL_LAST[ndim]).reshape(B, -1, n)
+            inside = self._in_domain(flat)                                      # (B, C)
+            ok = inside.all(-1)
+            if mr == "headroom":
+                ok = ok & (rho_r >= self.lo_t).flatten(1).all(-1)
+        elif mr == "shift":
+            ok = (rho_r >= float(self.state_clamp)).flatten(1).all(-1)
+        else:
+            ok = (rho_r >= self.lo_t).flatten(1).all(-1)
+        return rho_r, flat, inside, ok
+
+    def _project_rest(self, h, test: list):
+        """The state projection of ``h`` after its first pass's test (:meth:`_project_test`), handed over in the
+        one-entry list ``test``, which this empties (so that the caller keeps no reference to the test's tensors):
+        the first pass's projected state, then the other passes. A row that passed a test keeps its state from then
+        on, bit for bit."""
+        mr, ndim, B, n, N = self.mass_restore, self.ndim, self.B, self.n, self.N
+        ops, grid = self.ops, self.grid
         cell = (B,) + (1,) * (ndim + 1)
         dc = h[DC[ndim]]                                                       # (B, n)
         dc_full = dc.view(B, n, *(1,) * ndim)
         target = dc.real
         active = torch.ones(B, dtype=torch.bool, device=h.device)
         lo = float(self.state_clamp)
-        for _ in range(STATE_PROJ_ITERS):
-            rho_r = ops.irfft(h * N)
-            if sp == "domain":
-                flat = rho_r.permute(*CHANNEL_LAST[ndim]).reshape(B, -1, n)
-                inside = self._in_domain(flat)                                  # (B, C)
-                proj = torch.where(inside.unsqueeze(-1), flat, self._nearest_on_domain(flat))
-                p = proj.reshape(B, *grid, n).permute(*CHANNEL_SECOND[ndim])
-                ok = inside.all(-1)
+        for i in range(STATE_PROJ_ITERS):
+            rho_r, flat, inside, ok = test.pop() if i == 0 else self._project_test(h)
+            if self.state_proj == "domain":
+                p = torch.where(inside.unsqueeze(-1), flat, self._nearest_on_domain(flat))
+                p = p.reshape(B, *grid, n).permute(*CHANNEL_SECOND[ndim])
                 if mr == "headroom":
-                    lo_t = self.lo_t
-                    ok = ok & (rho_r >= lo_t).flatten(1).all(-1)
-                    p = p.clamp(min=lo_t)
+                    p = p.clamp(min=self.lo_t)
+            elif mr == "shift":
+                p = rho_r.clamp(min=lo)
             else:
-                if mr == "shift":
-                    ok = (rho_r >= lo).flatten(1).all(-1)
-                    p = rho_r.clamp(min=lo)
-                else:
-                    lo_t = self.lo_t
-                    ok = (rho_r >= lo_t).flatten(1).all(-1)
-                    p = rho_r.clamp(min=lo_t)
+                p = rho_r.clamp(min=self.lo_t)
             if mr == "headroom":
-                p = self._restore_mass(p, target, lo_t)
+                p = self._restore_mass(p, target, self.lo_t)
             active = active & ~ok
             new = ops.rfft(p) / N
             new = torch.where(self.dc_mask, dc_full, new)
             h = torch.where(active.view(cell), new, h)
+            rho_r = flat = inside = ok = p = new = None   # this pass's tensors go before the next test
         return h
 
     def _restore_mass(self, rho_r, target, lo):
@@ -1689,7 +1769,8 @@ class SpeedUpSPDE:
         return _imex.pointwise_fields(self.model, self.state, *self._field_inputs, self.real, rows=self.B)
 
     def _step(self, refresh: bool) -> torch.Tensor:
-        """One step from ``self.state``; ``refresh``: re-freeze ``M_s`` (batched bound) first."""
+        """One step from ``self.state`` up to the state projection (Hermitian already); ``refresh``: re-freeze
+        ``M_s`` (batched bound) first."""
         ops, N, ndim = self.ops, self.N, self.ndim
         h = self.state
         rho = None
@@ -1745,14 +1826,30 @@ class SpeedUpSPDE:
             nh = n_hat.permute(*to_last).unsqueeze(-1)
             rhs = rh + self.dt * Fh + self.MH @ rh + self.dt * nh
         new = (self.A_inv @ rhs).squeeze(-1).permute(*to_second)
-        new = self._hermitianize(new)
-        new = self._project(new)
-        return new
+        return self._hermitianize(new)
 
     def _advance(self, refresh: bool) -> None:
+        """One step, every pass of the state projection in it."""
         self.step_t.add_(1)
-        new = self._step(refresh)
-        self.state.copy_(new)
+        self.state.copy_(self._project(self._step(refresh)))
+
+    def _advance_head(self, refresh: bool) -> torch.Tensor:
+        """A step up to the state projection's first test (the projection's exit): the state takes the step's
+        result, which a row that passes the test keeps; the result and the test are kept for
+        :meth:`_advance_tail`. Returns ``True`` (a 0-dim tensor on the device) where a row failed the test."""
+        self.step_t.add_(1)
+        h = self._step(refresh)
+        test = self._project_test(h)
+        self.state.copy_(h)
+        self._pending = (h, test)
+        return ~test[3].all()
+
+    def _advance_tail(self) -> None:
+        """The rest of the state projection of the step :meth:`_advance_head` ran, into the state: what
+        :meth:`_advance` would have given, bit for bit."""
+        h, test = self._pending[0], [self._pending[1]]
+        self._pending = None
+        self.state.copy_(self._project_rest(h, test))
 
     # ----------------------------------------------------------------------------------------- graph ----
 
@@ -1763,9 +1860,10 @@ class SpeedUpSPDE:
         out += list(self.fail_step.values()) + list(self.fail_val.values())
         return out
 
-    def _capture(self, kinds: Sequence[bool]) -> dict:
-        """One CUDA graph per refresh kind in ``kinds``, captured after a warm-up on a side stream; every
-        buffer and generator is put back to what it was."""
+    def _capture(self, kinds: Sequence[bool], proj_exit: bool) -> dict:
+        """The CUDA graphs (:class:`_StepGraphs`) of each refresh kind in ``kinds``, captured after a warm-up on a
+        side stream; with ``proj_exit`` (the projection's exit) two per kind, the step up to the state projection's
+        first test and the rest of the projection. Every buffer and generator is put back to what it was."""
         saved = [t.clone() for t in self._mutable()]
         gens = [g for g in dict.fromkeys(g for g in self.gens if g is not None)]
         gstates = [g.get_state() for g in gens]
@@ -1775,6 +1873,11 @@ class SpeedUpSPDE:
                 t.copy_(s)
             for g, s in zip(gens, gstates):
                 g.set_state(s)
+
+        def restore_buffers():
+            torch.cuda.synchronize(dev)
+            for t, s in zip(self._mutable(), saved):
+                t.copy_(s)
 
         dev = self.device
         default_state = torch.cuda.get_rng_state(dev) if any(g is None for g in self.gens) else None
@@ -1789,7 +1892,11 @@ class SpeedUpSPDE:
                         # back, say): a capture that fails part-way leaves the generators and the memory pool in
                         # capture mode, so such a step raises here, before any capture begins
                         with _host_syncs_raise() if i == 2 else nullcontext():
-                            self._advance(kind)
+                            if proj_exit:
+                                self._advance_head(kind)
+                                self._advance_tail()
+                            else:
+                                self._advance(kind)
             torch.cuda.current_stream(dev).wait_stream(side)
             torch.cuda.synchronize(dev)
             restore()
@@ -1804,14 +1911,20 @@ class SpeedUpSPDE:
                 # on the state's device: torch.cuda.graph's default capture stream is made once per process,
                 # on whichever device was current at the first capture
                 with torch.cuda.graph(g, pool=pool, stream=side):
-                    self._advance(kind)
+                    flag = self._advance_head(kind) if proj_exit else self._advance(kind)
                 pool = g.pool()
-                torch.cuda.synchronize(dev)
-                for t, s in zip(self._mutable(), saved):
-                    t.copy_(s)
-                graphs[kind] = g
+                restore_buffers()
+                graphs[kind] = step = _StepGraphs(g)
+                if proj_exit:
+                    # the rest of the projection reads what the head left in the shared pool (it draws no noise)
+                    step.flag, step.pending = flag, self._pending
+                    step.tail = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(step.tail, pool=pool, stream=side):
+                        self._advance_tail()
+                    restore_buffers()
         except Exception:
             torch.cuda.synchronize(dev)
+            self._pending = None
             restore()
             if default_state is not None:
                 torch.cuda.set_rng_state(default_state, dev)
@@ -1908,10 +2021,14 @@ class SpeedUpSPDE:
             use_graph = (self.device.type == "cuda") if self.graph_req == "auto" else bool(self.graph_req)
             if use_graph and self.device.type != "cuda":
                 raise ValueError("graph=True needs a CUDA device")
+            # the projection's exit, wherever the run has a projection
+            proj_exit = None if not self._projects() else (
+                True if _FORCE_PROJECTION_EXIT is None else bool(_FORCE_PROJECTION_EXIT))
+            self._pending = None
             graphs = {}
             if use_graph:
                 try:
-                    graphs = self._capture([False, True] if batched_refresh else [False])
+                    graphs = self._capture([False, True] if batched_refresh else [False], bool(proj_exit))
                 except Exception as exc:
                     if self.graph_req is True:
                         if isinstance(exc, _HostSyncError):
@@ -1930,10 +2047,12 @@ class SpeedUpSPDE:
                          "dtype": "fp64" if self.fp64 else "fp32", "precision": self.precision,
                          "eig_method": self.eig_method, "graph_error": self._graph_error,
                          "fields": self._field_names, "matrix_ops": self.matrix_ops,
-                         "matrix_ops_why": self.matrix_ops_why, **self._cell_fn_info, **chunk[1]}
+                         "matrix_ops_why": self.matrix_ops_why, "setup_check": self._setup_check,
+                         "projection_exit": proj_exit, **self._cell_fn_info, **chunk[1]}
             traj = [self.state.to("cpu", copy=True)]
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
+            proj_steps = 0 if proj_exit else None
             t0 = time.perf_counter()
             for step in range(1, n_steps + 1):
                 due = refresh is not None and step > 1 and (step - 1) % refresh == 0
@@ -1942,7 +2061,18 @@ class SpeedUpSPDE:
                     self._refresh_eager(step - 1)
                 kind = bool(due and batched_refresh)
                 if use_graph:
-                    graphs[kind].replay()
+                    g = graphs[kind]
+                    g.head.replay()
+                    # the projection's exit: one flag read per step, the rest of the projection only where a row
+                    # failed its first test
+                    if g.tail is not None and bool(g.flag):
+                        g.tail.replay()
+                        proj_steps += 1
+                elif proj_exit:
+                    if bool(self._advance_head(kind)):
+                        self._advance_tail()
+                        proj_steps += 1
+                    self._pending = None
                 else:
                     self._advance(kind)
                 if step % save_every == 0 or step == n_steps:
@@ -1953,6 +2083,7 @@ class SpeedUpSPDE:
                 torch.cuda.synchronize(self.device)
             # wall time of the stepping loop, saved frames and checks included (setup and capture are not)
             self.info["loop_seconds"] = time.perf_counter() - t0
+            self.info["projection_steps"] = proj_steps
             if self.source == _imex.BOUND and refresh is not None:
                 r_max = float(self.r_used_max.max())
                 if r_max > _imex._BOUND_WARN_R:
@@ -1967,6 +2098,9 @@ class SpeedUpSPDE:
         ``(fn, kind)``, and ``self._cell_fn_info`` why ``"auto"`` took the model's functions."""
         req = self.cell_fn_req
         self._cell_fn_info = {}
+        self._setup_check = None
+        # the model's own functions: the per-cell check of a large box does not compare them with themselves
+        self._model_fn = model_fn = model_cell_fn(self.model, self.ndim)
         if self.precision != "fp32":
             return self._reduced_cell_fn()
         if self.rhs != "fused":
@@ -1984,7 +2118,6 @@ class SpeedUpSPDE:
                                  f"{kernel_refusal(self.model, self.device, self.real)}; use cell_fn='model'")
             self._check_fused(fn)
             return fn, "cell_kernels"
-        model_fn = model_cell_fn(self.model, self.ndim)
         if req == "compile":
             fn = torch.compile(model_fn, dynamic=False)
             self._check_fused(fn)
@@ -2014,7 +2147,8 @@ class SpeedUpSPDE:
     def _reduced_cell_fn(self):
         """The cell kernel with ``precision``'s reduced-precision products. The model's own functions must
         pass the drift check, and the kernel's ``mu_loc`` and ``M`` must agree with theirs on the initial
-        state within that mode's tolerance; raises where it cannot run, never falls back to float32."""
+        state (above :data:`SETUP_CHECK_MAX_CELLS` cells, on the drift check's crop) within that mode's
+        tolerance; raises where it cannot run, never falls back to float32."""
         mode = self.precision
         if self.rhs != "fused":
             raise ValueError(f"precision={mode!r} needs the fused right-hand side; rhs resolved to "
@@ -2025,10 +2159,15 @@ class SpeedUpSPDE:
         if fn is None:
             raise ValueError(f"precision={mode!r}: aipf.rollout.cell_kernels has no kernel for "
                              f"{type(self.model).__name__} (or is not installed)")
-        model_fn = model_cell_fn(self.model, self.ndim)
+        model_fn = self._model_fn
         self._check_fused(model_fn)
         rho = self.ops.irfft(self.state * self.N)
-        kw = self._cell_kw()                # both at each cell's kBT where a kbt_field is given
+        if self._bounded_check():
+            crop = self._crop(rho)
+            rho = crop["rho"]
+            kw = {} if crop["kbt"] is None else {"cell_kbt": crop["kbt"].reshape(-1)}
+        else:
+            kw = self._cell_kw()            # both at each cell's kBT where a kbt_field is given
         got, ref = fn(rho, self.kBT_t, self.T_t, **kw), model_fn(rho, self.kBT_t, self.T_t, **kw)
         tiny = torch.finfo(self.real).tiny
         errs = {name: float((a - b).abs().max()) / max(float(b.abs().max()), tiny)
@@ -2041,27 +2180,136 @@ class SpeedUpSPDE:
         self._cell_fn_info = {"cell_fn_check": max(errs.values())}
         return fn, "cell_kernels"
 
+    def _bounded_check(self) -> bool:
+        """Whether the setup checks are bounded in memory (rows times cells above :data:`SETUP_CHECK_MAX_CELLS`)."""
+        return self.B * self.N > SETUP_CHECK_MAX_CELLS
+
     def _check_fused(self, cell_fn) -> None:
         """The fused right-hand side with ``cell_fn`` must agree with the model's forward on the initial state to
-        :data:`FUSED_CHECK_RTOL` of the largest drift: one evaluation, a sanity check, not a proof."""
+        :data:`FUSED_CHECK_RTOL` of the largest drift: one evaluation, a sanity check, not a proof. Above
+        :data:`SETUP_CHECK_MAX_CELLS` cells: ``cell_fn`` against the model's own functions on every cell
+        (:meth:`_check_cells`, not for those functions themselves), then the drift on a crop (:meth:`_crop`)."""
         ops, N = self.ops, self.N
         h = self.state
         rho = ops.irfft(h * N)
-        mu, M = self._cells(cell_fn, rho)
-        if M is None:
-            M = self._mobility(rho)
-        J = self.drift.flux(h, mu, M)
-        F_fused = self.drift.div(ops.rfft(J) / N)
-        with self._forward_fields():         # only the reference forward reads the fields through its pointwise mu
-            F_model = self.model(h, self.boxes, self.T_t)
+        if not self._bounded_check():
+            self._setup_check = "whole"
+            mu, M = self._cells(cell_fn, rho)
+            if M is None:
+                M = self._mobility(rho)
+            J = self.drift.flux(h, mu, M)
+            F_fused = self.drift.div(ops.rfft(J) / N)
+            with self._forward_fields():     # only the reference forward reads the fields through its pointwise mu
+                F_model = self.model(h, self.boxes, self.T_t)
+            where = "on the initial state"
+        else:
+            self._setup_check = "cells+crop"
+            if cell_fn is not self._model_fn:
+                self._check_cells(cell_fn, rho)
+            c = self._crop(rho)
+            del rho
+            mu, M = cell_fn(c["rho"], self.kBT_t, self.T_t,
+                            **({} if c["kbt"] is None else {"cell_kbt": c["kbt"].reshape(-1)}))
+            if c["v"] is not None:
+                mu = mu + c["v"].unsqueeze(0)
+            if M is None:
+                M = self._mobility(c["rho"])
+            drift = c["drift"]
+            F_fused = drift.div(c["ops"].rfft(drift.flux(c["h"], mu, M)) / math.prod(c["grid"]))
+            del mu, M
+            fields = (_imex.pointwise_fields(self.model, c["h"], c["kbt"], c["v"], self.real, rows=self.B)
+                      if self._field_names else nullcontext())
+            with fields:
+                F_model = self.model(c["h"], c["boxes"], self.T_t)
+            where = f"on a crop of the initial state, its first {c['grid']} cells"
         scale = float(F_model.abs().max())
         diff = float((F_fused - F_model).abs().max())
         tol = FUSED_CHECK_RTOL[self.real]
         if not (diff <= tol * max(scale, torch.finfo(self.real).tiny)):
             raise ValueError(
-                f"rhs='fused' does not reproduce {type(self.model).__name__}.forward on the initial state "
+                f"rhs='fused' does not reproduce {type(self.model).__name__}.forward {where} "
                 f"(max |difference| {diff!r} against max |F| {scale!r}, tolerance {tol} relative): its "
                 f"drift is not div(M grad(mu_loc + W * rho)) with M = model.mobility. Use rhs='model'")
+
+    def _check_cells(self, cell_fn, rho) -> None:
+        """``cell_fn``'s ``mu_loc`` and ``M`` against the model's own ``f_local.mu_pointwise`` and ``mobility`` (under
+        the run's ``clamp_rho`` guard) on every cell of ``rho``, the initial state ``(B, n, *grid)``, in runs of whole
+        ``x`` planes of at most :data:`SETUP_CHECK_MAX_CELLS` cells (rows times cells; at least one plane), each run
+        handed its cells of the fields as the steps hand them (its ``kBT`` as ``cell_kbt``, its ``v_ext`` added to
+        ``mu_loc``). Each output's largest difference over its largest value must be within
+        :data:`FUSED_CHECK_RTOL`; ``M`` is compared only where ``cell_fn`` gives one (else the steps call the
+        model's ``mobility`` too)."""
+        B, grid = self.B, self.grid
+        ref_fn = model_cell_fn(self.model, self.ndim, mobility=False)
+        kbt, V = self._fields.kbt, self._fields.v
+        planes = max(1, SETUP_CHECK_MAX_CELLS // (B * math.prod(grid[1:])))
+        zero = torch.zeros((), dtype=torch.float64, device=self.device)
+        diff, scale = {}, {}
+        for i0 in range(0, grid[0], planes):
+            i1 = min(i0 + planes, grid[0])
+            r = rho[:, :, i0:i1].contiguous()
+            kw = {} if kbt is None else {"cell_kbt": kbt[i0:i1].reshape(-1)}
+            mu, M = cell_fn(r, self.kBT_t, self.T_t, **kw)
+            pairs = [("mu", mu, ref_fn(r, self.kBT_t, self.T_t, **kw)[0])]
+            if V is not None:
+                v = V[:, i0:i1].unsqueeze(0)
+                pairs = [("mu", mu + v, pairs[0][2] + v)]
+            if M is not None:
+                pairs.append(("M", M, self._mobility(r)))
+            for name, a, b in pairs:
+                diff[name] = torch.maximum(diff.get(name, zero), (a - b).abs().max().to(torch.float64))
+                scale[name] = torch.maximum(scale.get(name, zero), b.abs().max().to(torch.float64))
+            del r, mu, M, pairs
+        tiny = torch.finfo(self.real).tiny
+        errs = {name: float(diff[name]) / max(float(scale[name]), tiny) for name in diff}
+        tol = FUSED_CHECK_RTOL[self.real]
+        bad = [name for name, e in errs.items() if not e <= tol]
+        if bad:
+            raise ValueError(
+                f"rhs='fused': the per-cell function does not reproduce {type(self.model).__name__}'s "
+                f"f_local.mu_pointwise and mobility on the initial state, checked on every cell in runs of at most "
+                f"{SETUP_CHECK_MAX_CELLS} cells: {', '.join(repr(k) for k in bad)} off by more than {tol} of the "
+                f"largest value (largest difference over the largest value: {errs})")
+
+    def _crop(self, rho) -> dict:
+        """The crop the bounded drift check runs on: the first :data:`SETUP_CHECK_CROP` cells of ``rho``
+        ``(B, n, *grid)`` along each axis (the whole axis where it is shorter; in two dimensions the last axis
+        shortened until the model reads the crop's half spectrum on the crop's length), every row, as a box of
+        its own at the same spacing. A dict: ``grid``; the crop's spectrum ``h`` and ``rho`` ``(B, n, *crop)``, its
+        inverse transform (what the forward reads); ``boxes``; the crops ``kbt`` and ``v`` of the fields (``None``
+        where not given); the operator set ``ops`` and the :class:`FusedDrift` ``drift`` of the crop, built per row
+        as :meth:`_row_setup` builds them."""
+        model, ndim, grid, dev = self.model, self.ndim, self.grid, self.device
+        crop = [min(SETUP_CHECK_CROP, g) for g in grid]
+        while crop[-1] > 1 and self._half_grid(crop) != tuple(crop):
+            crop[-1] -= 1
+        if self._half_grid(crop) != tuple(crop):
+            crop = list(grid)                 # no length reads back (a last axis of one cell): the whole box
+        crop = tuple(crop)
+        cells = tuple(slice(0, c) for c in crop)
+        h = torch.fft.rfftn(rho[(slice(None), slice(None)) + cells], dim=tuple(range(-ndim, 0))) / math.prod(crop)
+        ops = _imex._scheme_ops(model, h, self.n, ndim, self.real, dev)
+        # the density the forward reads, the crop's spectrum transformed back: the raw crop of ``rho`` differs from
+        # it at round-off, which on a near-uniform state is a sizeable share of the small drift
+        r = ops.irfft(h * math.prod(crop))
+        scale = torch.tensor([c / g for c, g in zip(crop, grid)], dtype=self.boxes.dtype, device=self.boxes.device)
+        boxes = self.boxes * scale
+        rows = [self._fused_row(h[b:b + 1], boxes[b:b + 1]) for b in range(self.B)]
+        drift = FusedDrift(ops, torch.cat([w for w, _ in rows]),
+                           [torch.cat([km[d] for _, km in rows]) for d in range(ndim)], self.drift.centre,
+                           _dc_mask(h.shape[-ndim:], ndim, dev), self.drift.matrix_ops)
+        kbt, V = self._fields.kbt, self._fields.v
+        return {"grid": crop, "rho": r, "h": h, "boxes": boxes, "ops": ops, "drift": drift,
+                "kbt": None if kbt is None else kbt[cells].contiguous(),
+                "v": None if V is None else V[(slice(None),) + cells].contiguous()}
+
+    def _half_grid(self, grid) -> tuple:
+        """The grid the model reads a half spectrum of ``grid`` on (:func:`aipf.spectral.half_spectrum_grid` in two
+        dimensions, an even last axis in three)."""
+        half = (*grid[:-1], grid[-1] // 2 + 1)
+        if self.ndim == 2:
+            return half_spectrum_grid(half, self.model.ops.grid)
+        return (*half[:-1], 2 * (half[-1] - 1))
 
 
 def _noisy_any(noise) -> bool:
