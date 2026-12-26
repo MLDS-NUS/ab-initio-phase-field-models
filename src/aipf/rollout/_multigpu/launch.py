@@ -107,8 +107,9 @@ def slab_options(knobs: dict, model=None):
                                   "graph; use graph='auto' or False")
     if knobs["bound_eig"] == "batched" or knobs["eig_method"] != "auto":
         raise NotImplementedError(
-            "a box split over GPUs refreshes m_stab='bound' with rollout_imex's exact eigenvalues "
-            "(bound_eig='exact'); leave bound_eig and eig_method at 'auto'")
+            "a box split over GPUs (or chunked) takes neither bound_eig='batched' nor an eig_method, whatever m_stab "
+            "is: it refreshes m_stab='bound' with rollout_imex's exact eigenvalues (bound_eig='exact'); leave "
+            "bound_eig and eig_method at 'auto'")
     if knobs["cell_fn"] == "compile":
         raise NotImplementedError("cell_fn='compile' is single-GPU only; use 'auto', 'kernel' or 'model'")
     options = {k: knobs[k] for k in _SLAB_KNOBS}

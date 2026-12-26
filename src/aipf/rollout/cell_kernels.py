@@ -1470,10 +1470,14 @@ class CellFn:
     slots are ``cell_kbt`` and ``LocalSpec.row_fn(cell_kbt)``, built in torch on each call as a
     ``(ncell, NROW_MU)`` array that every row reads at its cell index. ``M`` keeps its per-row slots, at
     ``T``; ``kBT`` is still checked and gives the per-row slots that ``mu_loc`` then does not read. With
-    ``cell_kbt=None`` the kernel reads the per-row slots, as without the keyword.
+    ``cell_kbt=None`` the kernel reads the per-row slots, as without the keyword. ``cell_slots``: that array
+    built once by :meth:`cell_slots` (or any run of whole rows of it, for a run of cells), in place of
+    ``cell_kbt``, for a caller that evaluates the same field at every step: the same values, without the torch
+    work of each call.
 
     Every check reads only shapes, dtypes and devices, so there is no host synchronisation: a call can be
-    captured in a CUDA graph (one with ``cell_kbt`` reads its values at each replay).
+    captured in a CUDA graph (one with ``cell_kbt`` reads its values at each replay, one with ``cell_slots``
+    the slots' values).
     A call raises once ``f_local.mu_pointwise`` (or, with ``M``, the mobility) is replaced on the instance
     (:func:`instance_overrides`), once a forward hook appears on the model, on a module of ``f_local`` or,
     with ``M``, on a module of the mobility (:func:`forward_hooks`), and once the model's attribute that
@@ -1602,6 +1606,29 @@ class CellFn:
                              f"its LocalSpec declares n_row={self.local.n_row}, so {self.local.n_row - 1}")
         return torch.stack([c.to(torch.float32).expand(ncell) for c in cols], dim=1).contiguous()
 
+    def cell_slots(self, cell_kbt: torch.Tensor) -> torch.Tensor:
+        """The chemical potential's slots of every cell at the per-cell kBT ``cell_kbt`` (float32 ``(ncell,)``
+        on the kernel's device), ``(ncell, NROW_MU)``: what a call with ``cell_kbt`` builds, to hand to calls
+        as ``cell_slots`` (rows ``r0:r1`` for the cells ``r0:r1``)."""
+        if not isinstance(cell_kbt, torch.Tensor):
+            raise TypeError(f"cell_kbt must be a tensor, got {type(cell_kbt).__name__}")
+        if cell_kbt.dim() != 1:
+            raise ValueError(f"cell_kbt must have one axis (one kBT per cell), got shape {tuple(cell_kbt.shape)}")
+        return self._cell_rows(cell_kbt, int(cell_kbt.shape[0]))
+
+    def _given_slots(self, cell_slots, ncell: int) -> torch.Tensor:
+        """``cell_slots`` checked as the ``(ncell, NROW_MU)`` slot array of :meth:`cell_slots` (shapes, dtypes and
+        devices only)."""
+        if not isinstance(cell_slots, torch.Tensor):
+            raise TypeError(f"cell_slots must be a tensor, got {type(cell_slots).__name__}")
+        want = (ncell, self.local.n_row)
+        if (tuple(cell_slots.shape) != want or cell_slots.dtype != torch.float32
+                or cell_slots.device != self.device or not cell_slots.is_contiguous()):
+            raise ValueError(f"cell_slots must be a contiguous float32 {want} tensor on {self.device} (the "
+                             f"slots of cell_slots(cell_kbt) for these cells); got {tuple(cell_slots.shape)} "
+                             f"{cell_slots.dtype} on {cell_slots.device}, contiguous={cell_slots.is_contiguous()}")
+        return cell_slots
+
     def _check_overrides(self) -> None:
         found = instance_overrides(self.f_local,
                                    self.mobility_module if self.has_M else None,
@@ -1663,12 +1690,17 @@ class CellFn:
 
     def __call__(self, rho: torch.Tensor, kBT: torch.Tensor, T: torch.Tensor,
                  out: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None, *,
-                 cell_kbt: Optional[torch.Tensor] = None
+                 cell_kbt: Optional[torch.Tensor] = None, cell_slots: Optional[torch.Tensor] = None
                  ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         B, ncell = self._check(rho)
+        if cell_kbt is not None and cell_slots is not None:
+            raise ValueError("give cell_kbt or cell_slots (the slots built from it), not both")
         rows = self._rows(kBT, T, B)
         # 0 is the null pointer: the kernel then reads the row's slots.
-        cells = 0 if cell_kbt is None else self._cell_rows(cell_kbt, ncell)
+        if cell_slots is not None:
+            cells = self._given_slots(cell_slots, ncell)
+        else:
+            cells = 0 if cell_kbt is None else self._cell_rows(cell_kbt, ncell)
         mu, M = self._outputs(rho, out, B)
         total = B * ncell
         if total == 0:

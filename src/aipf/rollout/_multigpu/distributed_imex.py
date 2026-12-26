@@ -19,7 +19,8 @@ reads off the whole grid is reduced over the ranks:
 - the noise is this rank's slab of the one-process draw (:class:`~.distributed_noise.SlabNoise`).
 
 The per-step physics is called through :class:`~.distributed_physics.SlabPhysics` (``mobility``, ``drift``,
-``noise_field``).
+``noise_field``); a physics may also run the whole step from the step's mobility on itself (``imex_update``, see
+:func:`rollout_imex_slab`), in place of the loop's drift, noise and update.
 
 With one process (no ``group``, or a group of one, ``split`` off) every transform is
 :class:`~aipf.spectral.SpectralOps`' own and every reduction the single-process one, so the loop computes what
@@ -210,7 +211,7 @@ def _max_norm(ops, M, n, ndim) -> torch.Tensor:
     cells = _cells_of(M, n, ndim)
     lam_max = in_cell_batches(lambda c: torch.linalg.eigvalsh(c)[:, -1], cells)
     if not ops.split or ops.group.size == 1:
-        return cells[torch.argmax(lam_max)]
+        return cells[torch.argmax(lam_max)].clone()       # a copy: the per-cell array is not kept alive by it
     _, idx, rank = _first_max(ops, lam_max)
     plane = math.prod(ops.real_shape[1:])
     out = (cells[idx - ops.x0 * plane].clone() if ops.group.rank == rank
@@ -475,10 +476,17 @@ def rollout_imex_slab(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float
     ``"bound"``) and the noise amplitude at the predicted state built from it (the step's ``M`` comes from
     ``mobility``); a physics with ``begin_step(step)`` and ``raise_failures()`` (one that keeps a failed noise
     factor on the device) has the first called at the start of each step and the second before a refresh of the
-    stabiliser, at each saved frame and at the end. ``frames``: ``"rank0"`` returns the
-    saved states ``(n_saved, n, Gx, Gy, Gzr)`` on the CPU on rank 0 and ``None`` elsewhere; ``"local"`` returns
-    each rank's modes of them. ``stats``, a dict, receives the number of steps in which the projection acted
-    (``projection_steps``), its passes (``projection_passes``), the noise draw used, the slab sizes and
+    stabiliser, at each saved frame and at the end; a physics whose ``imex_update`` is not ``None`` runs each step
+    from the step's mobility on itself, ``imex_update(rho_hat, held, boxes, T, amp, dt, MH, A_inv, filt=...,
+    w_scale=..., predictor=...)`` (``held`` the list ``[rho, M, w]`` of the step's real-space state, its mobility
+    and raw draw or ``None``, which the physics empties, the loop keeping no other reference; ``w_scale`` a
+    ``kbt_field``'s per-cell factor of the draw, ``predictor`` ``(frac dt, MH_pred, A_pred_inv, predictor_floor)`` or
+    ``None``) returning the new modes before the Hermitian projection, in place of the drift, the noise and the
+    update ``A_inv @ rhs``; a physics with ``operators(M_s, H_k, k2, dt, n, device, real, cplx, frac)`` builds the
+    frozen operators (:func:`aipf.rollout.imex._operators`' values, stored as its update reads them). ``frames``:
+    ``"rank0"`` returns the saved states ``(n_saved, n, Gx, Gy, Gzr)`` on the CPU on rank 0 and ``None`` elsewhere;
+    ``"local"`` returns each rank's modes of them. ``stats``, a dict, receives the number of steps in which the
+    projection acted (``projection_steps``), its passes (``projection_passes``), the noise draw used, the slab sizes and
     ``loop_seconds``, the wall time of this rank's stepping loop (synchronised with its GPU before and after;
     setup excluded, saved frames included)."""
     if physics is None:
@@ -626,7 +634,11 @@ def _run(physics: SlabPhysics, ops: SlabOps, rho_hat, boxes, T_t, kBT, rho_bar, 
         if frac is not None:
             amp_floor = float(noise["predictor_floor"])
         stream = SlabNoise(ops, n, generator, device, real, draw=noise_draw)
-    A_inv, MH, A_pred_inv, MH_pred = _operators(M_s, H_k, k2, dt, n, device, real, cplx, frac)
+    # a physics that stores the frozen operators as its own update reads them builds them (same values)
+    operators = getattr(physics, "operators", None) or _operators
+    A_inv, MH, A_pred_inv, MH_pred = operators(M_s, H_k, k2, dt, n, device, real, cplx, frac)
+    if refresh_every is None:
+        del W_k, H_k, k2, M_s                       # only a refresh reads them again
     if stats is not None:
         stats.update({"noise_draw": None if stream is None else stream.mode, "group_size": ops.group.size,
                       "split": ops.split, "real_shape": ops.real_shape, "mode_shape": ops.mode_shape,
@@ -647,6 +659,9 @@ def _run(physics: SlabPhysics, ops: SlabOps, rho_hat, boxes, T_t, kBT, rho_bar, 
     # a physics that keeps its failures on the device is told where a step starts and asked to raise them
     begin_step = getattr(physics, "begin_step", None)
     raise_failures = getattr(physics, "raise_failures", None)
+    # a physics that runs the step from its mobility on itself (drift, noise and the update A_inv (h + dt F + MH h
+    # + dt n)) in place of the drift, noise and update below
+    update = getattr(physics, "imex_update", None)
 
     def save(state):
         if frames == "local":
@@ -672,58 +687,67 @@ def _run(physics: SlabPhysics, ops: SlabOps, rho_hat, boxes, T_t, kBT, rho_bar, 
                     H_k = W_k + _shared_hessian(model, rho_bar, kBT, ops)
                 M_s = _frozen_mobility(physics, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
                                        bound_margin, stabiliser_log, step - 1)
-                A_inv, MH, A_pred_inv, MH_pred = _operators(M_s, H_k, k2, dt, n, device, real, cplx,
-                                                            frac)
+                A_inv, MH, A_pred_inv, MH_pred = operators(M_s, H_k, k2, dt, n, device, real, cplx,
+                                                           frac)
             rho_now = ops.irfft(rho_hat * N)
             M = physics.mobility(rho_now, T_t)
-            if together:
-                w = stream.draw()
-                if w_scale is not None:
-                    w = w * w_scale
-                F_hat, z_hat = physics.drift_and_noise(rho_hat, rho_now, M, boxes, T_t, w, amp)
-                del M, rho_now, w
-                n_hat = noise_div(z_hat)
-                del z_hat
-            else:
-                F_hat = physics.drift(rho_hat, rho_now, M, boxes, T_t)
-            rh = rho_hat.permute(*to_last).unsqueeze(-1)
-            Fh = F_hat.permute(*to_last).unsqueeze(-1)
-            if noise is None:
+            if update is not None:
+                # the state, its mobility and the draw handed over in a list the physics empties: the loop keeps no
+                # reference to them, so each is freed once the physics is done with it
+                held = [rho_now, M, None if noise is None else stream.draw()]
                 del M, rho_now
-                rhs = rh + dt * Fh + MH @ rh
-            elif together:
-                nh = n_hat.permute(*to_last).unsqueeze(-1)
-                rhs = rh + dt * Fh + MH @ rh + dt * nh
-                del n_hat, nh
+                rho_hat = update(rho_hat, held, boxes, T_t, amp, dt, MH, A_inv, filt=filt, w_scale=w_scale,
+                                 predictor=None if frac is None else (frac * dt, MH_pred, A_pred_inv, amp_floor))
+                del held
             else:
-                w = stream.draw()
-                if w_scale is not None:
-                    w = w * w_scale
-                if frac is None:
-                    zeta = physics.noise_field(M, w, amp)
-                    del M, rho_now
+                if together:
+                    w = stream.draw()
+                    if w_scale is not None:
+                        w = w * w_scale
+                    F_hat, z_hat = physics.drift_and_noise(rho_hat, rho_now, M, boxes, T_t, w, amp)
+                    del M, rho_now, w
+                    n_hat = noise_div(z_hat)
+                    del z_hat
                 else:
-                    zeta0 = physics.noise_field(M, w, amp)
+                    F_hat = physics.drift(rho_hat, rho_now, M, boxes, T_t)
+                rh = rho_hat.permute(*to_last).unsqueeze(-1)
+                Fh = F_hat.permute(*to_last).unsqueeze(-1)
+                if noise is None:
                     del M, rho_now
-                    n0_hat = noise_hat(zeta0)
-                    del zeta0
-                    star = (A_pred_inv @ (rh + (frac * dt) * Fh + MH_pred @ rh)) \
-                        .squeeze(-1).permute(*to_second)
-                    rho_amp = ops.irfft((star + (frac * dt) * n0_hat) * N)
-                    del star, n0_hat
-                    M_amp = amp_mobility(rho_amp.clamp(min=amp_floor), T_t)
-                    del rho_amp
-                    zeta = physics.noise_field(M_amp, w, amp)
-                    del M_amp
-                del w
-                n_hat = noise_hat(zeta)
-                del zeta
-                nh = n_hat.permute(*to_last).unsqueeze(-1)
-                rhs = rh + dt * Fh + MH @ rh + dt * nh
-                del n_hat, nh
-            del F_hat, Fh, rh
-            rho_hat = (A_inv @ rhs).squeeze(-1).permute(*to_second)
-            del rhs
+                    rhs = rh + dt * Fh + MH @ rh
+                elif together:
+                    nh = n_hat.permute(*to_last).unsqueeze(-1)
+                    rhs = rh + dt * Fh + MH @ rh + dt * nh
+                    del n_hat, nh
+                else:
+                    w = stream.draw()
+                    if w_scale is not None:
+                        w = w * w_scale
+                    if frac is None:
+                        zeta = physics.noise_field(M, w, amp)
+                        del M, rho_now
+                    else:
+                        zeta0 = physics.noise_field(M, w, amp)
+                        del M, rho_now
+                        n0_hat = noise_hat(zeta0)
+                        del zeta0
+                        star = (A_pred_inv @ (rh + (frac * dt) * Fh + MH_pred @ rh)) \
+                            .squeeze(-1).permute(*to_second)
+                        rho_amp = ops.irfft((star + (frac * dt) * n0_hat) * N)
+                        del star, n0_hat
+                        M_amp = amp_mobility(rho_amp.clamp(min=amp_floor), T_t)
+                        del rho_amp
+                        zeta = physics.noise_field(M_amp, w, amp)
+                        del M_amp
+                    del w
+                    n_hat = noise_hat(zeta)
+                    del zeta
+                    nh = n_hat.permute(*to_last).unsqueeze(-1)
+                    rhs = rh + dt * Fh + MH @ rh + dt * nh
+                    del n_hat, nh
+                del F_hat, Fh, rh
+                rho_hat = (A_inv @ rhs).squeeze(-1).permute(*to_second)
+                del rhs
             rho_hat = hermitianize_slab(rho_hat, ops)
             rho_hat = _project(rho_hat, ops, state_proj, state_clamp, domain, mass_restore, stats)
             if step % save_every == 0 or step == n_steps:

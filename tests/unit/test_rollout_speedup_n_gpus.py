@@ -23,8 +23,9 @@ import dist_checks
 from aipf.functional.nonlocal_kernel import NonlocalKernel
 from test_rollout_speedup import REDUCED_TOL, TOL, _err
 from aipf.rollout import speedup
-from aipf.rollout.speedup import (AUTO_CELL_CHUNK, AUTO_CHUNK_MEMORY_SHARE, RUN_BYTES_PER_CELL, SpeedUpSPDE,
-                                  auto_cell_chunk, cell_activations, rollout_speedup, run_bytes_per_cell)
+from aipf.rollout.speedup import (AUTO_CELL_CHUNK, AUTO_CHUNK_MEMORY_SHARE, CHUNKED_WARN_SHARE, RUN_BYTES_PER_CELL,
+                                  SpeedUpSPDE, auto_cell_chunk, cell_activations, rollout_speedup,
+                                  run_bytes_per_cell)
 
 #: An H200's total memory in bytes, as torch reports it.
 H200 = 150_111_977_472
@@ -117,15 +118,16 @@ def test_auto_chunks_one_box_exactly_where_its_estimate_exceeds_the_share(n, wid
 
 def test_auto_says_where_even_the_chunked_run_would_not_fit():
     """Chunks bound only the networks' activations: where the chunked run's estimate (the slab loop's whole-box
-    arrays and one chunk) is above the share as well, the box is still chunked, with a warning and a note naming
-    an n_gpus to split it over."""
+    arrays and one chunk) is above :data:`CHUNKED_WARN_SHARE` of the memory, the box is still chunked, with a
+    warning and a note naming an n_gpus to split it over if it runs out of memory."""
     model = _nonlocal(2, 16)
-    base = run_bytes_per_cell("slab", 2, 0)
-    assert base == sum(c * m for c, m in zip(RUN_BYTES_PER_CELL["slab"][:3], (1, 2, 4)))
-    edge = int((AUTO_CHUNK_MEMORY_SHARE * H200 / base) ** (1 / 3)) + 2
-    with pytest.warns(RuntimeWarning, match=r"even chunked .*\(n_gpus=2 or more\)"):
+    base = run_bytes_per_cell("chunked", 2, 0)
+    assert base == sum(c * m for c, m in zip(RUN_BYTES_PER_CELL["chunked"][:3], (1, 2, 4)))
+    assert AUTO_CHUNK_MEMORY_SHARE < CHUNKED_WARN_SHARE < 1
+    edge = int((CHUNKED_WARN_SHARE * H200 / base) ** (1 / 3)) + 2
+    with pytest.warns(RuntimeWarning, match=r"even chunked .*upper bound.*\(n_gpus=2 or more\)"):
         chunk, rec = auto_cell_chunk(model, (edge,) * 3, 2, 1, 1, H200)
-    assert chunk is not None and rec["memory_estimate_chunked"] > AUTO_CHUNK_MEMORY_SHARE * H200
+    assert chunk is not None and rec["memory_estimate_chunked"] > CHUNKED_WARN_SHARE * H200
     assert "even chunked" in rec["cell_chunk_why"]
     import warnings
     with warnings.catch_warnings():
@@ -133,8 +135,42 @@ def test_auto_says_where_even_the_chunked_run_would_not_fit():
         fits = int((AUTO_CHUNK_MEMORY_SHARE * H200 / run_bytes_per_cell("engine", 2, cell_activations(model)))
                    ** (1 / 3)) + 2                     # chunked, and the chunked run fits
         chunk, rec = auto_cell_chunk(model, (fits,) * 3, 2, 1, 1, H200)
-    assert chunk is not None and rec["memory_estimate_chunked"] <= AUTO_CHUNK_MEMORY_SHARE * H200
+    assert chunk is not None and rec["memory_estimate_chunked"] <= CHUNKED_WARN_SHARE * H200
     assert "even chunked" not in rec["cell_chunk_why"]
+
+
+#: Peaks of one H/He box in the chunked slab loop on H200s (the published model, two species, 5 steps, noise
+#: on, both fields given, the cell kernels, chunks of 2^23 cells): grid, GPUs, the peak bytes PyTorch's allocator
+#: had allocated on each GPU above what was allocated before the call (on two GPUs nothing was, so a rank's peak
+#: holds its slab of the state), and whether the run finished. Where it ran out of memory the number is the peak
+#: before it failed, less than the run needed.
+CHUNKED_PEAKS = [(832, 1, 107.59e9, True), (864, 1, 115.31e9, False), (1000, 2, 101.42e9, True),
+                 (1056, 2, 119.40e9, True), (1080, 2, 126.50e9, False)]
+
+
+def test_auto_estimates_bound_the_measured_large_boxes():
+    """The estimates of ``cell_chunk="auto"`` against runs of an H/He-sized box (two species, ``K`` = 64) on H200s: the
+    engine at 480^3 stays whole; each large box is chunked, and the rule warns and names ``n_gpus`` exactly where the
+    chunked estimate is above :data:`CHUNKED_WARN_SHARE` of the memory, as it is for every run that ran out of memory
+    and for none that finished (they took 68-80% of the memory). Where the run finished, the whole-box part of the
+    chunked estimate alone (the cell kernels keep no chunk activations) is at least the peak measured on each GPU, for
+    that GPU's cells, and within 30% of it."""
+    import warnings
+    model = _nonlocal(2, 32)
+    assert cell_activations(model) == 64
+    assert auto_cell_chunk(model, (480,) * 3, 2, 1, 1, H200)[0] is None
+    for G, gpus, peak, finished in CHUNKED_PEAKS:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            chunk, rec = auto_cell_chunk(model, (G,) * 3, 2, 1, gpus, H200)
+        assert chunk == AUTO_CELL_CHUNK
+        above = rec["memory_estimate_chunked"] > CHUNKED_WARN_SHARE * H200
+        named = [w for w in caught if issubclass(w.category, RuntimeWarning) and "even chunked" in str(w.message)]
+        assert bool(named) == above and (not above or "n_gpus=" in str(named[0].message))
+        assert above != finished, (G, gpus)
+        cells = -(-G // gpus) * G * G
+        if finished:
+            assert peak <= cells * run_bytes_per_cell("chunked", 2, 0) <= 1.3 * peak
 
 
 def test_auto_reads_the_total_memory_of_the_devices_never_the_free_memory(monkeypatch):
@@ -457,7 +493,8 @@ def test_cuda_auto_chunks_a_box_with_fields_on_a_gpu_said_to_be_small(monkeypatc
 @pytest.mark.parametrize("fields", [False, True])
 def test_cuda_a_chunked_box_runs_the_cell_kernel_with_the_runs_products(mode, fields):
     """The slab loop builds the kernel with ``precision``'s products and checks it as the engine does: with one
-    chunk of every cell it is the engine with the same products, bit for bit."""
+    chunk of every cell it is the engine with the same products, bit for bit on this 16^3 grid, where the chunked
+    box's per-channel transforms round as the engine's batched ones (on some grids they differ at round-off)."""
     pytest.importorskip("triton")
     model, h0, box, T, dt, se, kw = _case("hhe", "cuda:0", grid=(16, 16, 16))
     if fields:

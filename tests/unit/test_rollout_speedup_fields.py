@@ -592,6 +592,49 @@ def test_cuda_the_kernel_reads_every_slot_at_each_cells_kbt(arm, monkeypatch):
 
 
 @cuda
+@pytest.mark.parametrize("noise_eval", ["ito", "kinetic"])
+@pytest.mark.parametrize("arm", ["nvrtc", "triton"])
+def test_cuda_the_kbt_slots_are_built_once_per_run_bit_for_bit(arm, noise_eval, monkeypatch):
+    """The cell kernel's slots of a ``kbt_field`` are built once per run (the field is the same at every step)
+    and handed to every step's call: the frames are those of the steps that hand it the field at each call, bit
+    for bit, with and without a graph."""
+    from aipf.rollout import cell_kernels
+    cell_fn = _cell_arm(arm, monkeypatch)
+    model, rows, box, T, kw = _model_with_local("joint_t_heads", "cuda")
+    kbt, v = _fields(GRID, 2, kw["kB"] * T, spread=0.3)
+    kw = dict(kw, kbt_field=kbt, v_ext=v, noise=dict(kw["noise"], noise_eval=noise_eval))
+    Ts = [T, 6200.0]
+    built = []
+    real = cell_kernels.CellFn.cell_slots
+
+    def counted(self, cell_kbt):
+        built.append(tuple(cell_kbt.shape))
+        return real(self, cell_kbt)
+    monkeypatch.setattr(cell_kernels.CellFn, "cell_slots", counted)
+
+    def run(graph, n_steps=6):
+        eng = SpeedUpSPDE(model, rhs="fused", cell_fn=cell_fn, graph=graph, **kw)
+        out = eng.run(torch.cat(rows[:2]).cuda(), box.view(1, 3).expand(2, 3), Ts, 5e-3, n_steps, save_every=2,
+                      generators=[_gen(60 + b, "cuda") for b in range(2)])
+        assert eng.info["cell_fn"] == "cell_kernels" and eng.info["graph"] is graph
+        return eng, out
+    once = {}
+    for graph in (True, False):
+        built.clear()
+        eng, once[graph] = run(graph)
+        assert built == [(512,)] and eng._cell_slots is not None
+        built.clear()
+        run(graph, n_steps=2)
+        assert built == [(512,)]
+    with monkeypatch.context() as m:
+        m.setattr(SpeedUpSPDE, "_run_cell_slots", lambda self: None)
+        for graph in (True, False):
+            eng, each = run(graph)
+            assert eng._cell_slots is None
+            assert torch.equal(each, once[graph])
+
+
+@cuda
 @pytest.mark.parametrize("mode", ["tf32x3", "fp16"])
 def test_cuda_reduced_precision_with_fields_hands_each_per_cell_call_the_cells_kbt(mode, monkeypatch):
     """``precision``'s tensor-core kernel with both fields: its comparison with the model's per-cell functions
@@ -611,7 +654,8 @@ def test_cuda_reduced_precision_with_fields_hands_each_per_cell_call_the_cells_k
     kernel_call, model_fn = TiledCellFn.__call__, speedup.model_cell_fn
 
     def kernel_spy(self, *args, **kwargs):
-        seen.append(("kernel", kwargs.get("cell_kbt") is not None))
+        # the per-cell kBT, or the slots built once from it (cell_slots)
+        seen.append(("kernel", kwargs.get("cell_kbt") is not None or kwargs.get("cell_slots") is not None))
         return kernel_call(self, *args, **kwargs)
 
     def model_fn_spy(*args, **kwargs):

@@ -943,6 +943,51 @@ def test_rows_share_the_cell_slots_and_read_nothing_past_them(backend, group, mo
 
 
 @pytest.mark.parametrize("backend", ["thread", "tiled"])
+def test_slots_built_once_are_the_cell_kbt_call_bit_for_bit(backend):
+    """``cell_slots(cell_kbt)`` handed to the calls in place of ``cell_kbt``: the same ``mu`` and ``M``, bit for
+    bit, on the whole grid and on a run of cells (the run's rows of the slots), at every call."""
+    dev = _gpu()
+    f_local = _randomize(_local("joint with T ln T and T^2 heads"), 5).to(dev).eval()
+    mob = _randomize(_mobilities()[3], 2).to(dev).eval()
+    fn = ck.build_cell_fn_parts(f_local, mob, clamp_rho=1e-3, backend=backend)
+    B, grid, P = 2, (6, 5, 7), 210
+    rho = _field(2, B, grid, 4, dev)
+    T = torch.tensor([1.1, 1.35], device=dev)
+    kbt = _cell_kbt(P, 1.2, 6, dev)
+    slots = fn.cell_slots(kbt)
+    assert tuple(slots.shape) == (P, fn.local.n_row)
+    want = fn(rho, T, T, cell_kbt=kbt)
+    for _ in range(2):
+        got = fn(rho, T, T, cell_slots=slots)
+        assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+    part = rho[:, :, 2:4].contiguous()
+    r0, r1 = 2 * 35, 4 * 35
+    want = fn(part, T, T, cell_kbt=kbt[r0:r1])
+    got = fn(part, T, T, cell_slots=slots[r0:r1])
+    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+
+
+@pytest.mark.parametrize("backend", ["thread", "tiled"])
+def test_bad_cell_slots_are_refused(backend):
+    dev = _gpu()
+    f_local = _randomize(_local("joint with T ln T and T^2 heads"), 5).to(dev).eval()
+    fn = ck.build_cell_fn_parts(f_local, None, clamp_rho=1e-3, backend=backend)
+    rho = _field(2, 2, (4, 4), 0, dev)
+    kBT = torch.tensor([1.0, 1.2], device=dev)
+    kbt = torch.full((16,), 1.1, device=dev)
+    slots = fn.cell_slots(kbt)
+    fn(rho, kBT, kBT, cell_slots=slots)
+    with pytest.raises(ValueError):
+        fn(rho, kBT, kBT, cell_kbt=kbt, cell_slots=slots)
+    for bad in (slots[:15], slots[:, :1].contiguous(), slots.t(), slots.double(), slots.cpu(), [1.1] * 16):
+        with pytest.raises((ValueError, TypeError)):
+            fn(rho, kBT, kBT, cell_slots=bad)
+    for bad in (kbt.view(4, 4), kbt.double(), [1.1] * 16):
+        with pytest.raises((ValueError, TypeError)):
+            fn.cell_slots(bad)
+
+
+@pytest.mark.parametrize("backend", ["thread", "tiled"])
 def test_bad_cell_kbt_is_refused(backend):
     dev = _gpu()
     f_local = _randomize(FLocal(2, [0.3, 0.3], 1.0, 8, 8, ideal_form="gas"), 1).to(dev).eval()

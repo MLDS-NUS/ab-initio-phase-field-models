@@ -269,7 +269,238 @@ def test_the_physics_is_a_slab_physics():
         phys.mobility(torch.ones(1, 2, 6, 6, 6), torch.tensor([T]))
 
 
+# -- memory -------------------------------------------------------------------------------------------------
+
+def _physics(grid=(6, 6, 6)):
+    from aipf.rollout._multigpu.distributed import SlabOps
+    from aipf.spectral import make_ops
+    model, h0, box, T, kw = _hhe(grid)
+    return SpeedUpSlabPhysics(model, SlabOps(make_ops(grid, 2, nyquist_mask=True), SlabGroup(alone=True))), model
+
+
+@pytest.mark.parametrize("frac", [None, 0.5])
+def test_the_frozen_operators_are_stored_real_for_the_per_mode_kernels(frac):
+    """With the per-mode kernels the physics stores the loop's frozen operators real (the real parts of what the
+    loop builds, bit for bit: dtL is real); with the torch expressions it hands back the loop's complex ones."""
+    from aipf.rollout.imex import _operators
+    phys, model = _physics()
+    g = torch.Generator().manual_seed(3)
+    k2 = torch.rand((1, 6, 6, 4, 1, 1), generator=g)
+    H_k = torch.randn((1, 6, 6, 4, 2, 2), generator=g)
+    H_k = H_k + H_k.transpose(-1, -2)
+    M_s = torch.tensor([[1.0, 0.2], [0.2, 0.5]])
+    args = (M_s, H_k, k2, 5e-3, 2, torch.device("cpu"), torch.float32, torch.complex64, frac)
+    ref = _operators(*args)
+    phys.mode_ops = "torch"
+    for a, b in zip(phys.operators(*args), ref):
+        assert (a is None and b is None) or (a.dtype == torch.complex64 and torch.equal(a, b))
+    phys.mode_ops = "kernel"
+    got = phys.operators(*args)
+    assert (got[2] is None) == (frac is None)
+    for a, b in zip(got, ref):
+        if b is not None:
+            assert a.dtype == torch.float32 and torch.equal(a, b.real)
+
+
+def test_the_largest_cells_mobility_is_a_copy():
+    """``m_stab="max"`` on one process hands back the largest cell's ``M`` as a matrix of its own, so that it does
+    not keep the whole per-cell array alive for the run."""
+    from aipf.rollout._multigpu import distributed_imex
+    from aipf.rollout._multigpu.distributed import SlabOps
+    from aipf.spectral import make_ops
+    ops = SlabOps(make_ops((4, 4, 4), 2, nyquist_mask=True), SlabGroup(alone=True))
+    g = torch.Generator().manual_seed(1)
+    A = torch.randn((4 * 4 * 4, 2, 2), generator=g)
+    cells = A @ A.transpose(-1, -2) + 0.1 * torch.eye(2)
+    M = cells.reshape(1, 4, 4, 4, 2, 2).permute(0, 4, 5, 1, 2, 3)            # (1, n, n, *grid), cell-last memory
+    M_s = distributed_imex._max_norm(ops, M, 2, 3)
+    i = int(torch.argmax(torch.linalg.eigvalsh(cells)[:, -1]))
+    assert torch.equal(M_s, cells[i])
+    assert M_s.untyped_storage().nbytes() == 4 * M_s.element_size()
+
+
+@pytest.mark.parametrize("refresh_every", [None, 2])
+def test_without_a_refresh_the_loop_keeps_nothing_only_a_refresh_reads(refresh_every):
+    """The loop's kernel ``W(|k|)``, the stabiliser ``M_s`` it froze and what holds them are freed once the frozen
+    operators are built, unless a refresh rebuilds them (``refresh_every``)."""
+    import gc
+    import weakref
+    from aipf.rollout._multigpu import distributed_imex
+    model, h0, box, T, kw = _hhe()
+    held = {}
+    w_hat = model.kernel.w_hat
+
+    def tracked_w_hat(k, *a, **k2):
+        out = w_hat(k, *a, **k2)
+        if not a and not k2:                    # the loop's own call (the drift's reads the grid)
+            held["W_k"] = weakref.ref(out)
+        return out
+    frozen = distributed_imex._frozen_mobility
+
+    def tracked_frozen(*a, **k):
+        out = frozen(*a, **k)
+        held.setdefault("M_s", weakref.ref(out))
+        return out
+    alive = []
+    begin = SpeedUpSlabPhysics.begin_step
+
+    def at_begin(self, step):
+        if step == 1:
+            gc.collect()
+            alive.append({k: r() is not None for k, r in held.items()})
+        return begin(self, step)
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(model.kernel, "w_hat", tracked_w_hat)
+        mp.setattr(distributed_imex, "_frozen_mobility", tracked_frozen)
+        mp.setattr(SpeedUpSlabPhysics, "begin_step", at_begin)
+        rollout_speedup_slab(model, h0, box, T, 5e-3, 2, generator=torch.Generator().manual_seed(1),
+                             refresh_every=refresh_every, **_alone(**kw))
+    finally:
+        mp.undo()
+    assert alive == [{"W_k": refresh_every is not None, "M_s": refresh_every is not None}]
+
+
+def test_the_drift_wavenumbers_are_broadcast_views_of_the_same_values():
+    """The slab drift's ``k`` times its axis's Nyquist mask holds one value per index of that axis, broadcast to
+    the modes: the products the drift reads are those of the whole arrays, bit for bit."""
+    phys, model = _physics((6, 8, 10))
+    phys.matrix_ops = phys.mode_ops = "torch"
+    box = torch.tensor([[4.2, 5.6, 7.0]])
+    fd = phys._drift_op(box, torch.complex64)
+    ops = phys.ops
+    for k, m, km in zip(ops.k_axes(box), (ops.MX_ODD, ops.MY_ODD, ops.MZ_ODD), fd.km):
+        assert km.shape == k.shape and torch.equal(km, k * m)
+        assert km.untyped_storage().nbytes() < (k * m).untyped_storage().nbytes()
+
+
+def test_flux_and_noise_builds_its_buffer_when_none_is_given():
+    """``FusedDrift.flux_and_noise`` with ``out=None`` returns a new contiguous ``(B, n, 2 ndim, *grid)`` buffer, the
+    values written into a given one bit for bit."""
+    from aipf.rollout import cell_matrix
+    phys, model = _physics()
+    phys.matrix_ops = phys.mode_ops = "torch"
+    box = torch.tensor([[4.2, 4.2, 4.2]])
+    fd = phys._drift_op(box, torch.complex64)
+    g = torch.Generator().manual_seed(2)
+    rho = 0.4 + 0.02 * torch.randn((1, 2, 6, 6, 6), generator=g)
+    h = torch.fft.rfftn(rho, dim=(-3, -2, -1)) / 216
+    mu = torch.randn((1, 2, 6, 6, 6), generator=g)
+    A = torch.randn((1, 6, 6, 6, 2, 2), generator=g)
+    M = (A @ A.transpose(-1, -2) + 0.1 * torch.eye(2)).permute(0, 4, 5, 1, 2, 3)
+    w = torch.randn((1, 2, 3, 6, 6, 6), generator=g)
+    given = torch.empty((1, 2, 6, 6, 6, 6))
+    fd.flux_and_noise(h, mu, M, w, 0.3, given, cell_matrix.CellFailures.empty(1, "cpu"))
+    new = fd.flux_and_noise(h, mu, M, w, 0.3, None, cell_matrix.CellFailures.empty(1, "cpu"))
+    assert new.shape == given.shape and new.is_contiguous() and torch.equal(new, given)
+
+
+def _gradient_by_direction(device, grid):
+    """The slab drift's gradient of ``mu``, inverse-transformed one direction at a time, against the batched inverse
+    transform, bit for bit."""
+    from aipf.rollout._multigpu.distributed import SlabOps
+    from aipf.spectral import make_ops
+    model = _hhe()[0].to(device)
+    ops = SlabOps(make_ops(grid, 2, nyquist_mask=True).to(device), SlabGroup(alone=True))
+    phys = SpeedUpSlabPhysics(model, ops)
+    phys.matrix_ops = phys.mode_ops = "torch"
+    fd = phys._drift_op(torch.tensor([[0.7 * g for g in grid]], device=device), torch.complex64)
+    assert fd.per_direction
+    g = torch.Generator(device).manual_seed(4)
+    h = ops.rfft(0.4 + 0.02 * torch.randn((1, 2, *grid), generator=g, device=device)) / math.prod(grid)
+    mu = torch.randn((1, 2, *grid), generator=g, device=device)
+    got = fd._grad_mu(h, mu)
+    fd.per_direction = False
+    assert torch.equal(got, fd._grad_mu(h, mu))
+
+
+@pytest.mark.parametrize("grid", [(6, 6, 6), (8, 6, 10), GRID2])
+def test_the_gradient_by_direction_is_the_batched_one(grid):
+    _gradient_by_direction("cpu", grid)
+
+
+@pytest.mark.parametrize("grid", [(6, 6, 6), (8, 6, 10), GRID2])
+def test_a_chunked_or_split_box_transforms_the_flux_one_channel_at_a_time(grid):
+    """On a chunked or a split box the step transforms its flux and noise one channel at a time (the transform's
+    buffers hold one channel), the batched transform's values up to rounding; a whole box in one process keeps the
+    batched transform, the engine's."""
+    from aipf.rollout._multigpu import speedup_slab
+    from aipf.rollout._multigpu.distributed import SlabOps
+    from aipf.spectral import make_ops
+    full = make_ops(grid, 2, nyquist_mask=True)
+    g = torch.Generator().manual_seed(6)
+    f = torch.randn((1, 2, 2 * len(grid), *grid), generator=g)
+    N = math.prod(grid)
+    split = SlabOps(full, SlabGroup(alone=True), split=True)
+    got, ref = speedup_slab._rfft_by_channel(split, f, N), split.rfft(f) / N
+    assert got.shape == ref.shape and float((got - ref).abs().max() / ref.abs().max()) < 1e-6
+    calls = []
+    real = speedup_slab._rfft_by_channel
+
+    def spy(*a):
+        calls.append(a[0].split)
+        return real(*a)
+    model, h0, box, T, kw = _hhe()
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(speedup_slab, "_rfft_by_channel", spy)
+        mp.setattr(SpeedUpSlabPhysics, "imex_update", property(lambda self: self._imex_update))
+        for s, chunk in ((False, None), (True, None), (False, 72)):
+            calls.append(("run", s, chunk))
+            rollout_speedup_slab(model, h0, box, T, 5e-3, 2, generator=torch.Generator().manual_seed(1),
+                                 split=s, cell_chunk=chunk, **_alone(**kw))
+    finally:
+        mp.undo()
+    runs = [i for i, c in enumerate(calls) if isinstance(c, tuple)]
+    per_run = [calls[i + 1:j] for i, j in zip(runs, runs[1:] + [len(calls)])]
+    assert per_run[0] == [] and per_run[1] and per_run[2]
+    assert set(per_run[1]) == {True} and set(per_run[2]) == {False}
+
+
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+@cuda
+@pytest.mark.parametrize("grid", [(6, 6, 6), (16, 16, 24), (64, 64, 80), GRID2])
+def test_cuda_the_gradient_by_direction_is_the_batched_one(grid):
+    _gradient_by_direction("cuda", grid)
+
+
+@cuda
+def test_cuda_the_per_mode_kernels_read_real_operators_on_the_slab():
+    """The slab loop's per-mode kernels read the frozen operators stored real, as the engine's do, and the frames
+    are the engine's bit for bit (the floor projection)."""
+    from aipf.rollout import mode_update
+    model, h0, box, T, kw = _hhe(grid=(16, 16, 16))
+    model, h0 = model.cuda(), h0.cuda()
+    kinds = []
+    real = mode_update.imex_update
+
+    def spy(h, fh, km, km_noise, filt, dc_mask, MH, A_inv, *a, **k):
+        kinds.append((MH.dtype, A_inv.dtype))
+        return real(h, fh, km, km_noise, filt, dc_mask, MH, A_inv, *a, **k)
+
+    def gen():
+        return torch.Generator("cuda").manual_seed(11)
+
+    def eng(n):
+        return rollout_speedup(model, h0, box, T, 5e-3, n, generator=gen(), rhs="fused", cell_fn="kernel", **kw)
+
+    def slab(n, stats=None):
+        return rollout_speedup_slab(model, h0, box, T, 5e-3, n, generator=gen(), cell_fn="kernel", stats=stats,
+                                    **_alone(**kw))
+    for _ in range(2):
+        eng(2), slab(2)
+    ref = eng(4)
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(mode_update, "imex_update", spy)
+        st = {}
+        out = slab(4, st)
+    finally:
+        mp.undo()
+    assert st["mode_ops"] == "kernel" and kinds and set(kinds) == {(torch.float32, torch.float32)}
+    assert torch.equal(out, ref)
 
 
 @cuda
@@ -299,14 +530,17 @@ def test_cuda_one_process_is_the_engine_bitwise_with_the_trust_domain(noise_eval
 
 @cuda
 @pytest.mark.parametrize("cell_fn", ["model", "kernel"])
-@pytest.mark.parametrize("noise_eval", ["ito", "midpoint"])
+@pytest.mark.parametrize("noise_eval", ["ito", "midpoint", None])
 def test_cuda_one_process_with_fields_is_the_engine_bitwise(cell_fn, noise_eval):
+    """The slab loop in one process and the engine with both fields, each step's update by the per-mode kernels
+    (the slab physics' ``imex_update``): bit for bit, deterministic, Ito and with the predictor."""
     from aipf.rollout.spinodal import trust_domain
     from aipf.system import load
     model, h0, box, T, kw = _hhe(grid=(16, 16, 16))
     model, h0 = model.cuda(), h0.cuda()
-    kw = _with_fields(dict(kw, state_proj="domain", domain=trust_domain(load("hhe")),
-                           noise=dict(kw["noise"], noise_eval=noise_eval)), T, "both", (16, 16, 16))
+    noise = None if noise_eval is None else dict(kw["noise"], noise_eval=noise_eval)
+    kw = _with_fields(dict(kw, state_proj="domain", domain=trust_domain(load("hhe")), noise=noise), T, "both",
+                      (16, 16, 16))
 
     def gen():
         return torch.Generator("cuda").manual_seed(11)
@@ -322,7 +556,46 @@ def test_cuda_one_process_with_fields_is_the_engine_bitwise(cell_fn, noise_eval)
     st = {}
     assert torch.equal(slab(8, st), eng(8))
     assert st["cell_fn"] == {"model": "model", "kernel": "cell_kernels"}[cell_fn]
-    assert st["matrix_ops"] == "kernel"
+    assert st["matrix_ops"] == st["mode_ops"] == "kernel"
+
+
+@cuda
+@pytest.mark.parametrize("noise_eval", ["ito", "midpoint", None])
+def test_cuda_one_process_with_the_torch_mode_expressions_is_the_engine_bitwise(noise_eval, monkeypatch):
+    """With the per-mode kernels forced off on both, the slab loop runs its own drift, noise and update (the
+    physics has no ``imex_update``) and the engine the torch expressions of its update: bit for bit, with the
+    matrix kernels on."""
+    from aipf.rollout import mode_update
+    from aipf.rollout._multigpu import speedup_slab
+    model, h0, box, T, kw = _hhe(grid=(16, 16, 16))
+    model, h0 = model.cuda(), h0.cuda()
+    noise = None if noise_eval is None else dict(kw["noise"], noise_eval=noise_eval)
+    kw = _with_fields(dict(kw, noise=noise), T, "both", (16, 16, 16))
+    monkeypatch.setattr(mode_update, "_FORCE_MODE_OPS", "torch")
+    hooked = []
+    real = speedup_slab.SpeedUpSlabPhysics._imex_update
+
+    def spy(self, *args, **kwargs):
+        hooked.append(1)
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(speedup_slab.SpeedUpSlabPhysics, "_imex_update", spy)
+
+    def gen():
+        return torch.Generator("cuda").manual_seed(11)
+
+    def eng(n, info=None):
+        return rollout_speedup(model, h0, box, T, 5e-3, n, generator=gen(), rhs="fused", cell_fn="kernel", info=info,
+                               **kw)
+
+    def slab(n, stats=None):
+        return rollout_speedup_slab(model, h0, box, T, 5e-3, n, generator=gen(), cell_fn="kernel", stats=stats,
+                                    **_alone(**kw))
+    for _ in range(2):
+        eng(2), slab(2)
+    st, info = {}, {}
+    assert torch.equal(slab(8, st), eng(8, info))
+    assert st["mode_ops"] == info["mode_ops"] == "torch" and st["matrix_ops"] == info["matrix_ops"] == "kernel"
+    assert not hooked
 
 
 @cuda

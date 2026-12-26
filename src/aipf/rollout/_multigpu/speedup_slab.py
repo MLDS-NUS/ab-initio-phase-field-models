@@ -17,12 +17,19 @@ SpeedUpSPDE's fused right-hand side does on the whole grid:
 - the per-cell products (the flux ``M grad(mu)``, the noise field ``amp L w`` with ``L L^T = M + 1e-12 I``) by
   :mod:`aipf.rollout.cell_matrix`, as the engine runs them: its generated kernels where
   :func:`~aipf.rollout.cell_matrix.matrix_ops_rule` takes them on every rank, else the batched ``cholesky_ex``
-  and ``einsum`` products (``stats["matrix_ops"]`` and ``stats["matrix_ops_why"]``). A failed noise factor waits
-  on the device, with no host synchronisation in the step: the loop calls :meth:`SpeedUpSlabPhysics.begin_step`
-  at each step's start and :meth:`SpeedUpSlabPhysics.raise_failures` before a refresh of the stabiliser, at each
-  saved frame and at the end, which raises the engine's ``LinAlgError`` (the first failing cell in C order of
-  the whole grid, the step) on the rank whose slab holds it, and :class:`~.distributed.SlabRunError` naming it
-  on the other ranks, at the same call.
+  and ``einsum`` products (``stats["matrix_ops"]`` and ``stats["matrix_ops_why"]``);
+- the per-mode products by :mod:`aipf.rollout.mode_update` where
+  :func:`~aipf.rollout.mode_update.mode_ops_rule` takes its kernels on every rank (``stats["mode_ops"]`` and
+  ``stats["mode_ops_why"]``): the drift's gradient stage, and the step's update from the forward transforms of the
+  flux and the noise field, ``A_inv (h + dt F + MH h + dt n)`` with the divergences, the noise filter and the
+  ``k = 0`` rule in one kernel (:meth:`SpeedUpSlabPhysics.imex_update`, which the loop then calls in place of
+  its own drift, noise and update), as the engine's fused step does; with the torch expressions the loop runs its
+  own update. A ``kbt_field``'s per-cell factor of the noise draw is applied in the noise products. A failed noise
+  factor waits on the device, with no host synchronisation in the step: the loop calls
+  :meth:`SpeedUpSlabPhysics.begin_step` at each step's start and :meth:`SpeedUpSlabPhysics.raise_failures` before a
+  refresh of the stabiliser, at each saved frame and at the end, which raises the engine's ``LinAlgError`` (the
+  first failing cell in C order of the whole grid, the step) on the rank whose slab holds it, and
+  :class:`~.distributed.SlabRunError` naming it on the other ranks, at the same call.
 
 The fused form is the model's drift only for a :class:`~aipf.functional.nonlocal_kernel.NonlocalKernel` whose
 ``forward``, ``mobility`` and chemical potential are the class's own (SpeedUpSPDE's ``rhs="auto"`` rule); any
@@ -39,7 +46,9 @@ where both project the state the same way (the floor; the trust-domain projectio
 differently on the CPU, as between SpeedUpSPDE and ``rollout_imex``) and refresh a ``"bound"`` stabiliser with
 exact eigenvalues (SpeedUpSPDE's ``bound_eig="exact"``); with several, they agree with one process at float32
 round-off (the per-cell work is independent of the slab, so the transforms and the reductions are what can
-differ). ``cell_chunk`` bounds the memory of the per-cell evaluation.
+differ). ``cell_chunk`` bounds the memory of the per-cell evaluation; a chunked or split box also transforms its
+flux and noise one channel at a time, which bounds the step's peak (the batched transform's values up to its
+rounding, which can depend on how many channels are transformed together).
 
 A per-cell ``kBT`` (``kbt_field``) and an external potential (``v_ext``) are read as SpeedUpSPDE's fused path
 reads them: the per-cell function is handed this rank's cells of the ``kBT`` field (``cell_kbt``, the slots of
@@ -63,13 +72,14 @@ import torch
 
 from aipf.spectral import CHANNEL_SECOND, DC, k_squared
 
-from .. import cell_matrix
+from .. import cell_matrix, mode_update
 from .distributed import SlabOps, SlabRunError, known_everywhere
 from .distributed_imex import rollout_imex_slab
 from .distributed_physics import SlabPhysics
+from ..imex import _operators
 from ..speedup import (_KERNEL_MATMUL, FUSED_CHECK_RTOL, PRECISION_CHECK_RTOL, PRECISION_MODES, FusedDrift,
                        _external_cell_fn, auto_cell_kernel, cell_fn_rule, fused_form_refusal, kernel_refusal,
-                       model_cell_fn, noise_factor_message, noise_output)
+                       model_cell_fn, noise_factor_message, noise_output, real_if_real)
 
 __all__ = ["SpeedUpSlabPhysics", "rollout_speedup_slab", "SLAB_CELL_FN_MODES"]
 
@@ -106,8 +116,11 @@ class SpeedUpSlabPhysics(SlabPhysics):
         self._held = None
         self._fused_key = None
         self._fused: Optional[FusedDrift] = None
-        #: the per-cell products' implementation (cell_matrix), settled by prepare
+        self._slot_cache = None
+        #: the per-cell products' implementation (cell_matrix) and the per-mode products' (mode_update), settled by
+        #: prepare
         self.matrix_ops, self.matrix_ops_why = "torch", None
+        self.mode_ops, self.mode_ops_why = "torch", None
         # the noise factors' failures, kept on the device: the step and the factor of the step (begin_step), what
         # the last factor reported, and per factor (_FACTORS) the first failure as (step, global cell, code)
         self._step, self._factor = 0, 0
@@ -119,14 +132,23 @@ class SpeedUpSlabPhysics(SlabPhysics):
     def _cells(self, fn, rho: torch.Tensor, T: torch.Tensor, *, v: bool = True):
         """``fn`` on the slab, in runs of whole ``x`` planes of at most ``cell_chunk`` cells, with the run's
         fields as SpeedUpSPDE's fused path reads them: each run's cells of the per-cell kBT handed to ``fn`` as
-        ``cell_kbt`` (where one is given), then those of ``v_ext`` added to its ``mu_loc`` out of place
+        ``cell_kbt`` (where one is given; a function with ``cell_slots`` is handed the run's rows of the slots it
+        built once from them, :meth:`_slots`), then those of ``v_ext`` added to its ``mu_loc`` out of place
         (``v=False``: not added)."""
         kBT = self.model.kB * T
         kbt, V = self.kbt_rows, (self.v_rows if v else None)
         shape, n, second = self.ops.real_shape, self.n, CHANNEL_SECOND[self.ndim]
+        slots = self._slots(fn, kbt)
+
+        def kw(r0, r1):
+            if kbt is None:
+                return {}
+            if slots is not None:
+                return {"cell_slots": slots[r0:r1]}
+            return {"cell_kbt": kbt[r0:r1]}
         runs = self._plane_runs()
         if len(runs) == 1:
-            mu, M = fn(rho, kBT, T, **({} if kbt is None else {"cell_kbt": kbt}))
+            mu, M = fn(rho, kBT, T, **kw(0, None))
             if V is not None:
                 # (cells, n) seen as (1, n, *slab): the layout the engine adds the potential in
                 mu = mu + V.view(1, *shape, n).permute(*second)
@@ -136,8 +158,7 @@ class SpeedUpSlabPhysics(SlabPhysics):
         M = None
         for i0, i1 in runs:
             r0, r1 = i0 * plane, i1 * plane
-            m, Mc = fn(rho[:, :, i0:i1].contiguous(), kBT, T,
-                       **({} if kbt is None else {"cell_kbt": kbt[r0:r1]}))
+            m, Mc = fn(rho[:, :, i0:i1].contiguous(), kBT, T, **kw(r0, r1))
             if V is not None:
                 m = m + V[r0:r1].view(1, i1 - i0, *shape[1:], n).permute(*second)
             mu[:, :, i0:i1] = m
@@ -148,9 +169,21 @@ class SpeedUpSlabPhysics(SlabPhysics):
                 M[:, :, :, i0:i1] = Mc
         return mu, M
 
+    def _slots(self, fn, kbt: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        """The slots of this rank's per-cell kBT ``kbt`` for ``fn`` where it builds them
+        (:meth:`aipf.rollout.cell_kernels.CellFn.cell_slots`), built once per function and field: the field is the
+        same at every step. ``None`` without a field or for a function without them."""
+        build = getattr(fn, "cell_slots", None)
+        if kbt is None or not callable(build):
+            return None
+        held = self._slot_cache
+        if held is None or held[0] is not fn or held[1] is not kbt:
+            held = self._slot_cache = (fn, kbt, build(kbt))
+        return held[2]
+
     def _drift_op(self, boxes: torch.Tensor, cplx: torch.dtype) -> FusedDrift:
         """The fused drift's spectral part on this rank's modes, built again only when the box changes."""
-        key = (tuple(boxes.reshape(-1).tolist()), cplx, self.matrix_ops)
+        key = (tuple(boxes.reshape(-1).tolist()), cplx, self.matrix_ops, self.mode_ops)
         if self._fused is not None and self._fused_key == key:
             return self._fused
         model, ops, ndim = self.model, self.ops, self.ndim
@@ -161,15 +194,18 @@ class SpeedUpSlabPhysics(SlabPhysics):
             # an evaluator that reads the geometry fills every mode of the grid
             W = ops.local_modes(W.movedim((-2, -1), (1, 2))).movedim((1, 2), (-2, -1))
         masks = (ops.MX_ODD, ops.MY_ODD, getattr(ops, "MZ_ODD", None))[:ndim]
-        km = [k * m for k, m in zip(ks, masks)]
+        # each k times its axis's mask on the axes it varies along, broadcast to the modes (the same products,
+        # without an array per mode)
+        km = [(_compact(k) * m).expand(k.shape) for k, m in zip(ks, masks)]
         dc_mask = torch.zeros((1, 1, *ops.mode_shape), dtype=torch.bool)
         if ops.owns_dc:
             dc_mask[DC[ndim]] = True
         dev = kmag.device
         centre = getattr(model, "kernel_centre", None)
         real = kmag.dtype
+        # the gradient's inverse transform one direction at a time: a lower peak, which bounds the largest box
         self._fused = FusedDrift(ops, W.to(cplx), km, None if centre is None else centre.to(device=dev, dtype=real),
-                                 dc_mask.to(dev), self.matrix_ops)
+                                 dc_mask.to(dev), self.matrix_ops, self.mode_ops, per_direction=True)
         self._fused_key = key
         return self._fused
 
@@ -206,6 +242,7 @@ class SpeedUpSlabPhysics(SlabPhysics):
         model, ops = self.model, self.ops
         N = math.prod(ops.grid)
         rho = ops.irfft(rho_hat * N)
+        self._slot_cache = None
         self._prepare_matrix_ops(rho)
         req = self.cell_fn_req
         model_fn = model_cell_fn(model, self.ndim, mobility=False)
@@ -263,16 +300,22 @@ class SpeedUpSlabPhysics(SlabPhysics):
                      **self._matrix_info()}
 
     def _prepare_matrix_ops(self, rho: torch.Tensor) -> None:
-        """The per-cell products' implementation by :func:`~aipf.rollout.cell_matrix.matrix_ops_rule`, the same on
-        every rank (the kernels only where they build on every rank), and the failure records on the device."""
+        """The per-cell products' implementation by :func:`~aipf.rollout.cell_matrix.matrix_ops_rule` and the
+        per-mode products' by :func:`~aipf.rollout.mode_update.mode_ops_rule`, each the same on every rank (the
+        kernels only where every rank takes them), and the failure records on the device."""
         mode, why = cell_matrix.matrix_ops_rule(self.n, self.ndim, rho.dtype, rho.device)
         if not self._on_every_rank(mode == "kernel") and mode == "kernel":
             mode, why = "torch", "the matrix kernels did not build on every rank"
         self.matrix_ops, self.matrix_ops_why = mode, why
+        mode, why = mode_update.mode_ops_rule(self.n, self.ndim, rho.dtype, rho.device)
+        if not self._on_every_rank(mode == "kernel") and mode == "kernel":
+            mode, why = "torch", "the per-mode kernels did not build on every rank"
+        self.mode_ops, self.mode_ops_why = mode, why
         self._failure_records(rho.device)
 
     def _matrix_info(self) -> dict:
-        return {"matrix_ops": self.matrix_ops, "matrix_ops_why": self.matrix_ops_why}
+        return {"matrix_ops": self.matrix_ops, "matrix_ops_why": self.matrix_ops_why, "mode_ops": self.mode_ops,
+                "mode_ops_why": self.mode_ops_why}
 
     # -- the noise factor's failures, on the device ------------------------------------------------------------
 
@@ -383,11 +426,12 @@ class SpeedUpSlabPhysics(SlabPhysics):
     def drift(self, rho_hat, rho, M, boxes, T):
         return self._drift_with(self.fn, rho_hat, rho, boxes, T, mu=self._mu(rho, T), M=M)
 
-    def noise_field(self, M, w, amp):
+    def noise_field(self, M, w, amp, scale=None):
         """``amp L w``, ``L L^T = M + 1e-12 I`` per cell, by :func:`~aipf.rollout.cell_matrix.cell_noise` (the
-        engine's products); a failed factor is kept on the device (:meth:`raise_failures`), not raised here."""
+        engine's products), ``w`` times ``scale`` (``(1, 1, 1, *slab)``) where given; a failed factor is kept on the
+        device (:meth:`raise_failures`), not raised here."""
         out = noise_output(M, w, amp, self.matrix_ops)
-        cell_matrix.cell_noise(M, w, amp, out, self._failure_records(M.device), self.matrix_ops)
+        cell_matrix.cell_noise(M, w, amp, out, self._failure_records(M.device), self.matrix_ops, scale=scale)
         self._record_factor()
         return out
 
@@ -397,12 +441,123 @@ class SpeedUpSlabPhysics(SlabPhysics):
         which one transform moves to Fourier space."""
         fd = self._drift_op(boxes, rho_hat.dtype)
         N, ndim = math.prod(self.ops.grid), self.ndim
-        JZ = torch.empty((rho.shape[0], self.n, 2 * ndim, *rho.shape[2:]), dtype=rho.dtype, device=rho.device)
-        fd.flux_and_noise(rho_hat, self._mu(rho, T), M, w, amp, JZ, self._failure_records(rho.device))
+        JZ = fd.flux_and_noise(rho_hat, self._mu(rho, T), M, w, amp, None, self._failure_records(rho.device))
         self._record_factor()
         fh = self.ops.rfft(JZ) / N
         del JZ
         return fd.div(fh[:, :, :ndim]), [fh[:, :, ndim + d] for d in range(ndim)]
+
+    # -- the step's update by the per-mode kernels -------------------------------------------------------------
+
+    @property
+    def imex_update(self):
+        """The step's update (:meth:`_imex_update`) where the per-mode products run in kernels (``mode_ops ==
+        "kernel"``), which the loop then calls for the step's drift, noise and update; ``None`` with the torch
+        expressions (the loop runs its own update)."""
+        return self._imex_update if self.mode_ops == "kernel" else None
+
+    def operators(self, M_s, H_k, k2, dt, n, device, real, cplx, frac):
+        """The frozen operators ``(A_inv, MH, A_pred_inv, MH_pred)`` the loop builds at its start and at each refresh
+        (:func:`aipf.rollout.imex._operators`), stored as this physics' update reads them: real where the per-mode
+        kernels run (``dtL`` is real, as the kernel's ``w_hat(|k|)`` and the local Hessian are: half the memory,
+        the values unchanged, as SpeedUpSPDE stores them), complex for the loop's own update."""
+        ops = _operators(M_s, H_k, k2, dt, n, device, real, cplx, frac)
+        if self.mode_ops != "kernel":
+            return ops
+        stored = [None if A is None else real_if_real(A) for A in ops]
+        del ops
+        if any(A is not None and A.is_complex() for A in stored):
+            # a complex dtL (none of the fused path's kernels give one): kept complex, as the kernels read both
+            return tuple(None if A is None else A.to(cplx) for A in stored)
+        return tuple(stored)
+
+    def _imex_update(self, rho_hat, held, boxes, T, amp, dt, MH, A_inv, *, filt=None, w_scale=None, predictor=None):
+        """A step on this rank's modes from the step's mobility on, as SpeedUpSPDE's fused step runs it; ``held`` the
+        loop's list ``[rho, M, w]`` (the real-space state, its mobility ``M``, the raw draw or ``None`` without
+        noise), emptied here, so that each is freed once read: the drift, the noise field (``w_scale`` a
+        ``kbt_field``'s per-cell factor of the draw, ``(*slab)``), their forward transforms, and the update ``A_inv
+        (h + dt F + MH h + dt n)`` by :func:`aipf.rollout.mode_update.imex_update`; ``filt`` the noise filter;
+        ``predictor`` ``(frac dt, MH_pred, A_pred_inv, floor)`` of a ``noise_eval`` predictor (the predicted state from
+        the flux and the noise at the start of the step, the noise field at its mobility). Returns the new modes,
+        before the Hermitian projection."""
+        rho, M, w = held
+        held.clear()
+        fd = self._drift_op(boxes, rho_hat.dtype)
+        ops, ndim, mode = self.ops, self.ndim, self.mode_ops
+        N = math.prod(ops.grid)
+        mu = self._mu(rho, T)
+        del rho
+        if w is None:
+            fh = ops.rfft(fd.flux(rho_hat, mu, M)).div_(N)
+            del mu, M
+            return mode_update.imex_update(rho_hat, fh, fd.km, None, None, fd.dc_mask, MH, A_inv, dt, None, mode,
+                                           noise=False)
+        scale = None if w_scale is None else w_scale.view(1, 1, 1, *w_scale.shape)
+        if predictor is None:
+            JZ = fd.flux_and_noise(rho_hat, mu, M, w, amp, None, self._failure_records(rho_hat.device), scale=scale)
+            del mu, M, w
+            self._record_factor()
+            if ops.split or self.cell_chunk is not None:
+                # a box too large to run whole: one channel at a time, so that the transform's work space (and on a
+                # split box its exchange buffers) hold one channel rather than all
+                fh = _rfft_by_channel(ops, JZ, N)
+            else:
+                fh = ops.rfft(JZ)
+                fh.div_(N)
+            del JZ
+        else:
+            fdt, MH_pred, A_pred_inv, floor = predictor
+            fh = torch.empty((rho_hat.shape[0], self.n, 2 * ndim, *rho_hat.shape[2:]), dtype=rho_hat.dtype,
+                             device=rho_hat.device)
+            torch.div(ops.rfft(fd.flux(rho_hat, mu, M)), N, out=fh[:, :, :ndim])
+            del mu
+            zeta0 = self.noise_field(M, w, amp, scale)
+            del M
+            n0_hat = _noise_div(fd, [z / N for z in ops.rfft_many([zeta0[:, :, d] for d in range(ndim)])], filt)
+            del zeta0
+            star = mode_update.imex_update(rho_hat, fh, fd.km, None, None, fd.dc_mask, MH_pred, A_pred_inv, fdt, None,
+                                           mode, noise=False)
+            rho_amp = ops.irfft((star + fdt * n0_hat) * N)
+            del star, n0_hat
+            M_amp = self.model_mobility(rho_amp.clamp(min=floor), T)
+            del rho_amp
+            zeta = self.noise_field(M_amp, w, amp, scale)
+            del M_amp, w
+            for d, z in enumerate(ops.rfft_many([zeta[:, :, d] for d in range(ndim)])):
+                torch.div(z, N, out=fh[:, :, ndim + d])
+            del zeta
+        return mode_update.imex_update(rho_hat, fh, fd.km, fd.km, filt, fd.dc_mask, MH, A_inv, dt, None, mode,
+                                       noise=True)
+
+
+def _rfft_by_channel(ops, f: torch.Tensor, N: int) -> torch.Tensor:
+    """``ops.rfft(f) / N`` for ``f`` ``(B, n, k, *slab)``, one channel ``f[:, :, c]`` at a time into one buffer, so that
+    the transform's work space and exchange buffers hold one channel rather than all ``k`` (the same values up to
+    the transform's rounding, which may differ with the number of channels transformed together)."""
+    first = ops.rfft(f[:, :, 0])
+    out = torch.empty((*f.shape[:3], *first.shape[2:]), dtype=first.dtype, device=first.device)
+    torch.div(first, N, out=out[:, :, 0])
+    del first
+    for c in range(1, f.shape[2]):
+        torch.div(ops.rfft(f[:, :, c]), N, out=out[:, :, c])
+    return out
+
+
+def _compact(t: torch.Tensor) -> torch.Tensor:
+    """``t`` with each broadcast axis (stride zero) cut to length one: the values it holds, without repeats."""
+    return t[tuple(slice(0, 1) if s == 0 else slice(None) for s in t.stride())]
+
+
+def _noise_div(fd: FusedDrift, z_hat, filt):
+    """``i k . z_hat`` with the noise filter ``filt``, zero at ``k = 0``: the noise divergence on the drift's modes
+    and wavenumbers (the engine's, and the loop's ``noise_div``)."""
+    acc = fd.km[0] * z_hat[0]
+    for d in range(1, fd.ndim):
+        acc = acc + fd.km[d] * z_hat[d]
+    n_hat = 1j * acc
+    if filt is not None:
+        n_hat = n_hat * filt
+    return torch.where(fd.dc_mask, torch.zeros((), dtype=n_hat.dtype, device=n_hat.device), n_hat)
 
 
 def _check_physics_options(cell_fn, precision) -> None:

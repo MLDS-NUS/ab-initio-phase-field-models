@@ -197,6 +197,7 @@ def test_speedup_zeta_in_torch_mode_is_the_engine_noise_in_its_memory_layout(B, 
     amp = 0.37 if amp_kind == "number" else _row_amp([0.37, 1.9][:B], ndim, torch.float32, "cpu")
     flags = []
     stub = SimpleNamespace(B=B, amp=amp, matrix_ops="torch", _noise_fail=cm.CellFailures.empty(B, "cpu"),
+                           _fields=SimpleNamespace(w_scale=None),
                            _flag=lambda kind, bad, first, code: flags.append((kind, bad, first, code)))
     stub._flag_noise_factor = lambda kind: SpeedUpSPDE._flag_noise_factor(stub, kind)
     z = SpeedUpSPDE._zeta(stub, M, w, "chol")
@@ -333,6 +334,43 @@ def test_an_output_that_visibly_overlaps_is_refused():
     wide[:, :, :3] = g
     cm.cell_flux(M, wide[:, :, :3], wide[:, :, 3:6], "torch")
     assert torch.equal(wide[:, :, 3:6], cm.cell_flux(M, g, torch.empty_like(g), "torch"))
+
+
+def _scale(B, grid, dtype, seed, device="cpu"):
+    """A per-cell factor of the draw ``(B, 1, 1, *grid)`` in [0.5, 1.5]."""
+    return (0.5 + torch.rand(B, 1, 1, *grid, generator=_gen(seed), dtype=torch.float64)).to(dtype=dtype,
+                                                                                           device=device)
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_torch_noise_with_a_scale_is_the_scaled_draw_bit_for_bit(ndim, device):
+    n, grid, dtype = 2, GRIDS[ndim], torch.float32
+    M, g, w = _spd(2, n, grid, 10.0, dtype, 70, device), _cols(2, n, grid, dtype, 71, device), \
+        _cols(2, n, grid, dtype, 72, device)
+    amp = torch.tensor([0.37, 1.9], dtype=dtype, device=device)
+    for s in (_scale(2, grid, dtype, 73, device), _scale(1, grid, dtype, 74, device)):
+        f1, f2 = cm.CellFailures.empty(2, device), cm.CellFailures.empty(2, device)
+        got = cm.cell_noise(M, w, amp, torch.empty_like(w), f1, "torch", scale=s)
+        assert torch.equal(got, cm.cell_noise(M, w * s, amp, torch.empty_like(w), f2, "torch"))
+        both = torch.empty(2, n, 2 * ndim, *grid, dtype=dtype, device=device)
+        ref = torch.empty_like(both)
+        cm.cell_flux_noise(M, g, w, amp, both, None, "torch", scale=s)
+        cm.cell_flux_noise(M, g, w * s, amp, ref, None, "torch")
+        assert torch.equal(both, ref)
+
+
+def test_a_bad_scale_is_refused():
+    n, grid, f32 = 2, GRIDS[3], torch.float32
+    M, w = _spd(2, n, grid, 10.0, f32, 12), _cols(2, n, grid, f32, 14)
+    out = torch.empty_like(w)
+    for bad in (torch.ones(2, 1, 1, *grid, dtype=torch.float64), torch.ones(2, 2, 1, *grid),
+                torch.ones(3, 1, 1, *grid), torch.ones(*grid), torch.ones(2, 1, 1, *grid[:-1], 2)):
+        with pytest.raises(ValueError, match="scale must"):
+            cm.cell_noise(M, w, 1.0, out, None, "torch", scale=bad)
+    with pytest.raises(TypeError, match="scale must"):
+        cm.cell_noise(M, w, 1.0, out, None, "torch", scale=2.0)
+    cm.cell_noise(M, w, 1.0, out, None, "torch", scale=torch.ones(1, 1, 1, 1, 1, grid[-1]))   # broadcast
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=["f32", "f64"])
@@ -526,6 +564,37 @@ def test_kernel_flux_noise_is_the_two_calls_bit_for_bit(ndim, n, dtype):
     assert torch.equal(both[:, :, ndim:].nan_to_num(7.0), noise.nan_to_num(7.0))
     assert f2.first.tolist() == f1.first.tolist() == [-1, 11]
     assert f2.code.tolist() == f1.code.tolist()
+
+
+@gpu
+@pytest.mark.parametrize("dtype", DTYPES, ids=["f32", "f64"])
+@pytest.mark.parametrize("n", KERNEL_NS)
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_kernel_noise_with_a_scale_is_the_scaled_draw_bit_for_bit(ndim, n, dtype):
+    """The scale read in the kernel rounds ``w * scale`` as the separate product does: the factor, the noise
+    and the failures are those of the kernel on the scaled draw, for a scale per row, one for every row and a
+    strided one (a slice of a wider buffer)."""
+    M, g, w = _inputs(ndim, n, dtype)
+    M = _break_cells(M, 1, _failing_row_cells(n))
+    grid = tuple(M.shape[3:])
+    amp = torch.tensor([0.37, 1.9], dtype=dtype, device="cuda")
+    wide = _scale(2, (*grid[:-1], 2 * grid[-1]), dtype, 81, "cuda")[..., ::2]
+    for s in (_scale(2, grid, dtype, 80, "cuda"), _scale(1, grid, dtype, 82, "cuda"), wide):
+        f1, f2 = cm.CellFailures.empty(2, "cuda"), cm.CellFailures.empty(2, "cuda")
+        got = cm.cell_noise(M, w, amp, torch.empty_like(w), f1, "kernel", scale=s)
+        ref = cm.cell_noise(M, w * s, amp, torch.empty_like(w), f2, "kernel")
+        assert torch.equal(got.nan_to_num(7.0), ref.nan_to_num(7.0))
+        assert f1.first.tolist() == f2.first.tolist() == [-1, 11] and f1.code.tolist() == f2.code.tolist()
+        both = torch.empty(2, n, 2 * ndim, *grid, dtype=dtype, device="cuda")
+        cm.cell_flux_noise(M, g, w, amp, both, None, "kernel", scale=s)
+        ref2 = torch.empty_like(both)
+        cm.cell_flux_noise(M, g, w * s, amp, ref2, None, "kernel")
+        assert torch.equal(both.nan_to_num(7.0), ref2.nan_to_num(7.0))
+    # no scale: the draw as it is
+    plain = cm.cell_noise(M, w, amp, torch.empty_like(w), None, "kernel")
+    ones = cm.cell_noise(M, w, amp, torch.empty_like(w), None, "kernel", scale=torch.ones_like(_scale(2, grid, dtype,
+                                                                                                         0, "cuda")))
+    assert torch.equal(plain.nan_to_num(7.0), ones.nan_to_num(7.0))
 
 
 @gpu

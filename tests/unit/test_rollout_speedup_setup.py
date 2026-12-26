@@ -362,6 +362,13 @@ COLUMN_GRID = (192, 192, 256)
 #: what ran before), where two float32 runs whose matrix products differ only at round-off are 1.2e-4 apart
 COLUMN_TF32X3_TOL = 4e-4
 
+#: largest per-frame error (:func:`_err`) of the float32 engine with the per-mode kernels against float32 rollout_imex
+#: over five noisy steps of the full column: 2.3e-4, where the torch expressions (rollout_imex's own order of
+#: operations) give 6e-5. The column is near uniform: its largest fluctuation is about 1e-4 of the density, and the
+#: two runs part in low modes by about 1e-8 (one ulp of the density is 3e-8). Without noise, float32 rollout_imex and
+#: the engine either way are 5.8e-4 to 1.4e-3 from float64 rollout_imex over the five steps, the same to four digits.
+COLUMN_KERNEL_TOL = 4e-4
+
 
 def _column_at(grid, device, state_proj="domain"):
     """:func:`test_rollout_speedup_fields._column` on ``grid`` (the same mirror potential and temperature profile,
@@ -399,16 +406,32 @@ def column():
 
 
 @cuda
-def test_cuda_the_full_column_takes_the_bounded_check_with_the_kernel_and_matches_rollout_imex(column):
+def test_cuda_the_full_column_takes_the_bounded_check_with_the_kernel_and_matches_rollout_imex(column, monkeypatch):
+    """The engine's choices on the full column against rollout_imex: within :data:`COLUMN_KERNEL_TOL` with the
+    per-mode kernels, within ``TOL`` with the torch expressions of the update. The crop's drift in the check runs
+    the products the steps run (the matrix and per-mode kernels)."""
+    from aipf.rollout import mode_update
     model, h0, box, T, kw = column
     assert math.prod(COLUMN_GRID) > speedup.SETUP_CHECK_MAX_CELLS
     rollout_imex(model, h0, box, T, 5e-3, 1, generator=_gen(1, "cuda"), **kw)
-    ref = rollout_imex(model, h0, box, T, 5e-3, 5, save_every=5, generator=_gen(15, "cuda"), **kw)
+    ref = rollout_imex(model, h0, box, T, 5e-3, 5, save_every=5, generator=_gen(15, "cuda"), **kw).cpu()
+    real_crop, crop_ops = SpeedUpSPDE._crop, []
+
+    def recording(self, rho):
+        c = real_crop(self, rho)
+        crop_ops.append((c["drift"].matrix_ops, c["drift"].mode_ops))
+        return c
+    monkeypatch.setattr(SpeedUpSPDE, "_crop", recording)
     out, info = _run(model, h0, box, T, kw, n_steps=5, save_every=5)
-    assert (info["rhs"], info["cell_fn"], info["setup_check"], info["graph"]) == \
-        ("fused", "cell_kernels", "cells+crop", True), info
+    monkeypatch.setattr(SpeedUpSPDE, "_crop", real_crop)
+    assert (info["rhs"], info["cell_fn"], info["setup_check"], info["graph"], info["mode_ops"]) == \
+        ("fused", "cell_kernels", "cells+crop", True, "kernel"), info
+    assert crop_ops and set(crop_ops) == {(info["matrix_ops"], info["mode_ops"])} == {("kernel", "kernel")}
     assert "cell_fn_auto" not in info and info["cell_chunk"] is None
-    assert _err(out[:, 0], ref.cpu()) < TOL[torch.float32]
+    assert _err(out[:, 0], ref) < COLUMN_KERNEL_TOL
+    monkeypatch.setattr(mode_update, "_FORCE_MODE_OPS", "torch")
+    out, info = _run(model, h0, box, T, kw, n_steps=5, save_every=5)
+    assert info["mode_ops"] == "torch" and _err(out[:, 0], ref) < TOL[torch.float32]
 
 
 @cuda

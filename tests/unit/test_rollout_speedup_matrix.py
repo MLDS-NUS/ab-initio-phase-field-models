@@ -26,6 +26,7 @@ import torch
 import aipf.rollout.imex as imex
 import dist_checks
 from aipf.rollout import cell_matrix as cm
+from aipf.rollout import mode_update
 from aipf.rollout.imex import rollout_imex
 from aipf.rollout.speedup import SpeedUpSPDE, _host_syncs_raise, noise_factor_message, rollout_speedup
 from test_rollout_speedup import TOL, _err, _hhe
@@ -102,7 +103,7 @@ def test_fused_rows_are_rollout_imex_with_the_matrix_products_the_rule_takes(nam
     model, rows, box, Ts, dt, kw = case(name)
     model, rows = _on(device, model, rows)
     errs, info, out = _rows_vs_imex(model, rows, box, Ts, dt, 6, kw, device)
-    assert info["rhs"] == "fused" and info["matrix_ops"] == _want_ops(device), info
+    assert info["rhs"] == "fused" and info["matrix_ops"] == info["mode_ops"] == _want_ops(device), info
     assert ("generated kernels" in info["matrix_ops_why"]) is (device == "cuda"), info["matrix_ops_why"]
     assert bool(torch.isfinite(torch.view_as_real(out)).all())
     assert max(errs) < TOL[torch.float32], errs
@@ -116,7 +117,8 @@ def test_fused_rows_with_both_fields_are_rollout_imex(name, device):
     kbt, v = _fields(GRID, int(rows[0].shape[1]), kw["kB"] * Ts[0])
     kw = dict(kw, kbt_field=kbt, v_ext=v)
     errs, info, _ = _rows_vs_imex(model, rows, box, Ts, dt, 6, kw, device)
-    assert info["matrix_ops"] == _want_ops(device) and info["fields"] == ("v_ext", "kbt_field"), info
+    assert info["matrix_ops"] == info["mode_ops"] == _want_ops(device), info
+    assert info["fields"] == ("v_ext", "kbt_field"), info
     assert max(errs) < TOL[torch.float32], errs
 
 
@@ -146,7 +148,7 @@ def test_a_two_dimensional_fused_model_is_rollout_imex(noise_eval, device):
     kw = dict(kB=1.0, m_stab="max", state_proj="floor", state_clamp=1e-3, domain=None, mass_restore="shift",
               clamp_rho=1e-3, noise=noise, depth=1.0)
     errs, info, out = _rows_vs_imex(model, rows, torch.tensor([8.0, 6.5]), [1.0, 0.9], 1e-2, 6, kw, device)
-    assert info["rhs"] == "fused" and info["matrix_ops"] == _want_ops(device), info
+    assert info["rhs"] == "fused" and info["matrix_ops"] == info["mode_ops"] == _want_ops(device), info
     assert max(errs) < TOL[torch.float32], errs
 
 
@@ -171,7 +173,7 @@ def test_hhe_rows_across_the_stabiliser_the_noise_and_the_projection(knobs, devi
     if proj == "domain":
         kw.update(state_proj="domain", domain=dom)
     errs, info, _ = _rows_vs_imex(model, rows, box, [T, 6500.0], 5e-3, 6, kw, device, seeds=(70, 71))
-    assert info["matrix_ops"] == _want_ops(device), info
+    assert info["matrix_ops"] == info["mode_ops"] == _want_ops(device), info
     assert max(errs) < TOL[torch.float32], errs
 
 
@@ -181,15 +183,17 @@ def test_feb_twenty_deterministic_steps_stay_at_round_off(device):
     assert kw["noise"] is None
     model, rows = _on(device, model, rows)
     errs, info, _ = _rows_vs_imex(model, rows, box, Ts, dt, 20, kw, device, save_every=5)
-    assert info["matrix_ops"] == _want_ops(device), info
+    assert info["matrix_ops"] == info["mode_ops"] == _want_ops(device), info
     assert max(errs) < TOL[torch.float32], errs
 
 
 # -- the checks fail where they should ---------------------------------------------------------------------------
 
-def _transposed_noise(M, w, amp, out, fail, mode):
+def _transposed_noise(M, w, amp, out, fail, mode, *, scale=None):
     """``amp L^T w``: the factor's transpose, a wrong noise field of the right covariance only where ``L`` is
     diagonal."""
+    if scale is not None:
+        w = w * scale
     B, n = int(M.shape[0]), int(M.shape[1])
     ndim = M.dim() - 3
     grid = tuple(M.shape[3:])
@@ -204,10 +208,10 @@ def _transposed_noise(M, w, amp, out, fail, mode):
     return out
 
 
-def _transposed_flux_noise(M, g, w, amp, out, fail, mode):
+def _transposed_flux_noise(M, g, w, amp, out, fail, mode, *, scale=None):
     ndim = M.dim() - 3
     cm.cell_flux(M, g, out[:, :, :ndim], mode)
-    _transposed_noise(M, w, amp, out[:, :, ndim:], fail, mode)
+    _transposed_noise(M, w, amp, out[:, :, ndim:], fail, mode, scale=scale)
     return out
 
 
@@ -217,7 +221,7 @@ def test_a_transposed_noise_factor_fails_the_row_check(device, monkeypatch):
     model, rows = _on(device, model, rows[:2])
     Ts = [T, 6500.0]
     errs, info, _ = _rows_vs_imex(model, rows, box, Ts, 5e-3, 6, kw, device)
-    assert max(errs) < TOL[torch.float32] and info["matrix_ops"] == _want_ops(device)
+    assert max(errs) < TOL[torch.float32] and info["matrix_ops"] == info["mode_ops"] == _want_ops(device)
     monkeypatch.setattr(cm, "cell_noise", _transposed_noise)
     monkeypatch.setattr(cm, "cell_flux_noise", _transposed_flux_noise)
     errs, _, _ = _rows_vs_imex(model, rows, box, Ts, 5e-3, 6, kw, device)
@@ -239,7 +243,7 @@ def test_a_wrong_T_or_a_dropped_field_fails_the_row_check_and_a_deterministic_fi
         info = {}
         out = rollout_speedup(model, h0, box, T_, 5e-3, 6, save_every=2, generator=_gens([11], device)[0],
                               info=info, rhs="fused", **dict(kw, noise=noise), **fields)
-        assert info["matrix_ops"] == _want_ops(device)
+        assert info["matrix_ops"] == info["mode_ops"] == _want_ops(device)
         return out
     both = ref(T, kbt_field=kbt, v_ext=v)
     assert _err(run(T, kbt_field=kbt, v_ext=v), both) < tol
@@ -259,11 +263,12 @@ def test_the_model_right_hand_side_keeps_the_torch_products(monkeypatch):
         model, rows, box, Ts, dt, kw = case(name)
         for force in (None, "kernel"):
             monkeypatch.setattr(cm, "_FORCE_MATRIX_OPS", force)
+            monkeypatch.setattr(mode_update, "_FORCE_MODE_OPS", force)
             info = {}
             gens = None if kw["noise"] is None else _gens([1, 2], "cpu")
             rollout_speedup(model, torch.cat(rows), box, Ts, dt, 2, generator=gens, info=info, rhs="model", **kw)
-            assert info["rhs"] == "model" and info["matrix_ops"] == "torch", info
-            assert "rhs='model'" in info["matrix_ops_why"]
+            assert info["rhs"] == "model" and info["matrix_ops"] == info["mode_ops"] == "torch", info
+            assert "rhs='model'" in info["matrix_ops_why"] and "rhs='model'" in info["mode_ops_why"]
 
 
 @cuda
@@ -291,6 +296,74 @@ def test_cuda_forced_torch_products_and_a_lower_species_limit_run_the_same_bits(
     assert torch.equal(forced, limited)
     assert max(_err(kern[:, b], forced[:, b]) for b in range(2)) < TOL[torch.float32]
     assert not torch.equal(kern, forced)
+
+
+def _mode_case(name):
+    """``case(name)``, or ``"nonlocal_2d_midpoint"``: the two-dimensional nonlocal-kernel model with the midpoint
+    predictor."""
+    if name != "nonlocal_2d_midpoint":
+        return case(name)
+    noise = {"kBT_noise": 1.0, "noise_scale": 0.2, "noise_mode": "gaussian", "sigma_noise": 2.0,
+             "noise_eval": "midpoint", "predictor_floor": 1e-4}
+    kw = dict(kB=1.0, m_stab="max", state_proj="floor", state_clamp=1e-3, domain=None, mass_restore="shift",
+              clamp_rho=1e-3, noise=noise, depth=1.0)
+    return _nonlocal_2d(), _rows_2d(), torch.tensor([8.0, 6.5]), [1.0, 0.9], 1e-2, kw
+
+
+@cuda
+@pytest.mark.parametrize("name", ["hhe", "feb", "six_icnn64", "nonlocal_2d_midpoint"])
+def test_cuda_the_per_mode_kernels_store_real_operators_and_agree_with_the_torch_expressions(name, monkeypatch):
+    """The per-mode kernels (``info["mode_ops"] == "kernel"``, the rule's choice on CUDA) read the operators stored
+    real; with the torch expressions forced (or the species limit patched to one) they stay complex as
+    ``rollout_imex`` builds them, the same bits either way, and the two agree at round-off, graph or not."""
+    model, rows, box, Ts, dt, kw = _mode_case(name)
+    model, rows = _on("cuda", model, rows)
+    B = len(rows)
+    boxes = box.reshape(1, -1).expand(B, -1)
+    gens = None if kw["noise"] is None else (lambda: _gens([60, 61][:B], "cuda"))
+
+    def run(graph=True, **patch):
+        with monkeypatch.context() as m:
+            for key, value in patch.items():
+                m.setattr(mode_update, key, value)
+            eng = SpeedUpSPDE(model, rhs="fused", graph=graph, **kw)
+            out = eng.run(torch.cat(rows), boxes, Ts, dt, 6, save_every=2, generators=None if gens is None else gens())
+        return eng, out
+    eng_k, kern = run()
+    assert eng_k.info["mode_ops"] == "kernel" and eng_k.info["graph"] is True
+    ops = [eng_k.A_inv, eng_k.MH] + ([eng_k.A_pred_inv, eng_k.MH_pred] if eng_k.frac is not None else [])
+    assert eng_k.real_ops and not any(t.is_complex() for t in ops)
+    assert not eng_k.drift.W.is_complex() or bool(eng_k.drift.W.imag.any())
+    _, kern_eager = run(graph=False)
+    assert torch.equal(kern, kern_eager)
+    eng_f, forced = run(_FORCE_MODE_OPS="torch")
+    _, limited = run(MODE_KERNEL_MAX_N={torch.float32: 1, torch.float64: 1})
+    assert eng_f.info["mode_ops"] == "torch" and "forced" in eng_f.info["mode_ops_why"]
+    assert not eng_f.real_ops and eng_f.A_inv.is_complex() and eng_f.MH.is_complex()
+    assert torch.equal(forced, limited)
+    assert max(_err(kern[:, b], forced[:, b]) for b in range(B)) < TOL[torch.float32]
+
+
+def test_the_rows_hold_no_copy_of_what_the_batch_holds_and_a_run_frees_what_no_refresh_reads():
+    """The per-row operators, kernels and wavenumbers live once, in the batch; a run without a refresh frees the
+    stabiliser's Hessian and ``dt k^2``, one with the batched refresh keeps them and frees what only
+    ``rollout_imex``'s own refresh reads; the frames do not change."""
+    model, rows, box, T, kw, _ = _hhe()
+    gens = lambda: _gens([5], "cpu")[0]
+    eng = SpeedUpSPDE(model, rhs="fused", **kw)
+    out = eng.run(rows[0], box.view(1, 3), [T], [5e-3], 4, save_every=2, generators=[gens()])
+    for k in ("A_inv", "MH", "W_fwd", "km", "km_noise", "filt", "boxes", "H_k", "W_k", "k2"):
+        assert k not in eng.rows[0], k
+    assert eng.H_k is None and eng.dtk2 is None
+    assert eng.km_noise is eng.drift.km
+    ref = rollout_speedup(model, rows[0], box, T, 5e-3, 4, save_every=2, generator=gens(), rhs="fused", **kw)
+    assert torch.equal(out.reshape(ref.shape), ref)
+    eng = SpeedUpSPDE(model, rhs="fused", **dict(kw, m_stab="bound", bound_margin=1.5, refresh_every=2))
+    eng.run(rows[0], box.view(1, 3), [T], [5e-3], 4, save_every=2, generators=[gens()])
+    assert eng.H_k is not None and eng.dtk2 is not None and "H_k" not in eng.rows[0]
+    eng = SpeedUpSPDE(model, rhs="fused", **dict(kw, m_stab="mean", refresh_every=2))
+    eng.run(rows[0], box.view(1, 3), [T], [5e-3], 4, save_every=2, generators=[gens()])
+    assert eng.H_k is None and all(k in eng.rows[0] for k in ("H_k", "W_k", "k2"))
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA GPUs")
@@ -322,7 +395,7 @@ def test_a_chunked_box_reports_the_products_it_ran(device):
     info = {}
     rollout_speedup(model, h0, box, T, 5e-3, 2, generator=_gens([3], device)[0], info=info, cell_chunk=72, **kw)
     assert info["split"] == "box" and info["cell_chunk"] == 72
-    assert info["matrix_ops"] == _want_ops(device), info
+    assert info["matrix_ops"] == info["mode_ops"] == _want_ops(device), info
 
 
 @cuda

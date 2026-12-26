@@ -603,10 +603,15 @@ class TiledCellFn(ck.CellFn):
                                         BLOCK=self.block, WANT_M=bool(want_M and M is not None),
                                         CELL_MU=cells is not None, num_warps=self.num_warps)
 
-    def __call__(self, rho, kBT, T, out=None, *, cell_kbt=None):
+    def __call__(self, rho, kBT, T, out=None, *, cell_kbt=None, cell_slots=None):
         B, ncell = self._check(rho)
+        if cell_kbt is not None and cell_slots is not None:
+            raise ValueError("give cell_kbt or cell_slots (the slots built from it), not both")
         rows = self._rows(kBT, T, B)
-        cells = None if cell_kbt is None else self._cell_rows(cell_kbt, ncell)
+        if cell_slots is not None:
+            cells = self._given_slots(cell_slots, ncell)
+        else:
+            cells = None if cell_kbt is None else self._cell_rows(cell_kbt, ncell)
         mu, M = self._outputs(rho, out, B)
         self._launch(rho, rows, mu, M, True, cells)
         return mu, (M if self.has_M else None)

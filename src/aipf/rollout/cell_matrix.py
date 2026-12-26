@@ -7,7 +7,8 @@ and a noise draw, one column per spatial direction) and ``out`` is ``(B, n, k, *
 - :func:`cell_flux`: ``out[:, i, d] = sum_j M_ij g_jd``.
 - :func:`cell_noise`: ``out[:, i, d] = amp * sum_j L_ij w_jd``, ``L`` the lower Cholesky factor of ``M + 1e-12 I``
   (read from ``M``'s lower triangle, as ``torch.linalg.cholesky_ex`` reads it), with ``amp`` one number or one per
-  row ``(B,)``.
+  row ``(B,)``. An optional ``scale`` multiplies the draw first, one factor per row and cell ``(B, 1, 1, *grid)``
+  (or one row for every row): ``w * scale`` in the products, without that product's tensor.
 - :func:`cell_flux_noise`: both from one read of ``M``, the flux in ``out[:, :, :ndim]`` and the noise in
   ``out[:, :, ndim:]``, so that a caller can hand the two to one transform without concatenating them.
 
@@ -158,6 +159,8 @@ def _kernel_name(op: str, idx64: bool) -> str:
 def _emit_product(lines: List[str], op: str, idx64: bool, n: int, ndim: int, T: str) -> None:
     f32 = T == "float"
     fma, sqrt = ("fmaf", "sqrtf") if f32 else ("fma", "sqrt")
+    mul_rn = "__fmul_rn" if f32 else "__dmul_rn"
+    one = "1.0f" if f32 else "1.0"
     jitter = "1e-12f" if f32 else "1e-12"
     zero = "0.0f" if f32 else "0.0"
     amp_from_bits = "__int_as_float((int)a_bits)" if f32 else "__longlong_as_double(a_bits)"
@@ -172,7 +175,8 @@ def _emit_product(lines: List[str], op: str, idx64: bool, n: int, ndim: int, T: 
     w("    i64 mb, i64 mi, i64 mj, i64 m0, i64 m1, i64 m2,")
     w("    i64 gb, i64 gi, i64 gd, i64 g0, i64 g1, i64 g2,")
     w("    i64 wb, i64 wi, i64 wd, i64 w0, i64 w1, i64 w2,")
-    w("    i64 ob, i64 oi, i64 od, i64 o0, i64 o1, i64 o2)")
+    w("    i64 ob, i64 oi, i64 od, i64 o0, i64 o1, i64 o2,")
+    w(f"    const {T}* __restrict__ S, i64 sb, i64 s0, i64 s1, i64 s2)")
     w("{")
     # one row per block row of the launch, one cell (C order of the grid) per thread, then its coordinates
     w(f"    const i64 c = (i64)blockIdx.x * {_BLOCK} + threadIdx.x;")
@@ -228,9 +232,12 @@ def _emit_product(lines: List[str], op: str, idx64: bool, n: int, ndim: int, T: 
                 w(f"    const {T} l{i}_{j} = q{i}_{j} / l{j}_{j};")
         w("    if (code != 0 && P != 0) atomicMin(P + b, ((i64)cell << 8) | (i64)code);")
         w(f"    const {T} a = A != 0 ? A[b * a_stride] : {amp_from_bits};")
+        # the draw times the cell's scale, rounded as the separate product w * scale rounds it
+        w(f"    const {T} sc = S != 0 ? S[{base('s')}] : {one};")
         for j in range(n):
             for d in range(ndim):
-                w(f"    const {T} w{j}_{d} = W[ow + {j} * wi + {d} * wd];")
+                w(f"    {T} w{j}_{d} = W[ow + {j} * wi + {d} * wd];")
+                w(f"    if (S != 0) w{j}_{d} = {mul_rn}(w{j}_{d}, sc);")
         for i in range(n):
             for d in range(ndim):
                 w(f"    {{ {T} s = l{i}_0 * w0_{d};")
@@ -375,6 +382,31 @@ def _check_amp(amp: Amp, B: int, M: torch.Tensor) -> None:
         raise TypeError(f"amp must be a number or a tensor, got {type(amp).__name__}")
 
 
+def _check_scale(scale: Optional[torch.Tensor], B: int, M: torch.Tensor) -> None:
+    """``scale``: ``None``, or a tensor of ``M``'s dtype and device that broadcasts to ``(B, 1, 1, *grid)``."""
+    if scale is None:
+        return
+    if not isinstance(scale, torch.Tensor):
+        raise TypeError(f"scale must be None or a tensor, got {type(scale).__name__}")
+    grid = tuple(int(s) for s in M.shape[3:])
+    want = (B, 1, 1) + grid
+    if scale.dtype != M.dtype or scale.device != M.device:
+        raise ValueError(f"scale must be {M.dtype} on {M.device} as M is, got {scale.dtype} on {scale.device}")
+    ok = scale.dim() == len(want) and all(s in (1, w) for s, w in zip(scale.shape, want))
+    if not ok or any(int(s) != 1 for s in scale.shape[1:3]):
+        raise ValueError(f"scale must broadcast to {want} (one factor per row and cell), got {tuple(scale.shape)}")
+
+
+def _scale_strides(scale: Optional[torch.Tensor], B: int, grid: List[int]) -> List[int]:
+    """The row and grid strides of ``scale`` read as ``(B, 1, 1, *grid)``, padded to three grid axes; zeros
+    without one."""
+    if scale is None:
+        return [0] * 4
+    e = scale.expand(B, 1, 1, *grid)
+    s = [int(e.stride(0))] + [int(e.stride(3 + a)) for a in range(len(grid))]
+    return s + [0] * (4 - len(s))
+
+
 def _check_failures(fail: Optional[CellFailures], B: int, device) -> None:
     if fail is None:
         return
@@ -409,33 +441,37 @@ def cell_flux(M: torch.Tensor, g: torch.Tensor, out: torch.Tensor, mode: str) ->
 
 
 def cell_noise(M: torch.Tensor, w: torch.Tensor, amp: Amp, out: torch.Tensor, fail: Optional[CellFailures],
-               mode: str) -> torch.Tensor:
+               mode: str, *, scale: Optional[torch.Tensor] = None) -> torch.Tensor:
     """``out = amp L w`` per cell, ``L L^T = M + 1e-12 I``; the failures of the factorisation into ``fail``
-    (``None``: not reported). Returns ``out``."""
+    (``None``: not reported). ``scale``: ``w * scale`` in place of ``w``, ``scale`` broadcast to
+    ``(B, 1, 1, *grid)``. Returns ``out``."""
     _check_mode(mode, M)
     B, _, ndim, _ = _check(M, out, 1, w=w)
     _check_amp(amp, B, M)
     _check_failures(fail, B, M.device)
+    _check_scale(scale, B, M)
     if mode == "torch":
-        _torch_noise(M, w, amp, out, fail, ndim)
+        _torch_noise(M, w if scale is None else w * scale, amp, out, fail, ndim)
     else:
-        _launch("noise", M, None, w, amp, out, fail)
+        _launch("noise", M, None, w, amp, out, fail, scale)
     return out
 
 
 def cell_flux_noise(M: torch.Tensor, g: torch.Tensor, w: torch.Tensor, amp: Amp, out: torch.Tensor,
-                    fail: Optional[CellFailures], mode: str) -> torch.Tensor:
-    """:func:`cell_flux` into ``out[:, :, :ndim]`` and :func:`cell_noise` into ``out[:, :, ndim:]``, ``out``
-    ``(B, n, 2 ndim, *grid)``, from one read of ``M``; exactly what the two calls give. Returns ``out``."""
+                    fail: Optional[CellFailures], mode: str, *, scale: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """:func:`cell_flux` into ``out[:, :, :ndim]`` and :func:`cell_noise` (with ``scale``) into
+    ``out[:, :, ndim:]``, ``out`` ``(B, n, 2 ndim, *grid)``, from one read of ``M``; exactly what the two calls give.
+    Returns ``out``."""
     _check_mode(mode, M)
     B, _, ndim, _ = _check(M, out, 2, g=g, w=w)
     _check_amp(amp, B, M)
     _check_failures(fail, B, M.device)
+    _check_scale(scale, B, M)
     if mode == "torch":
         _torch_flux(M, g, out[:, :, :ndim], ndim)
-        _torch_noise(M, w, amp, out[:, :, ndim:], fail, ndim)
+        _torch_noise(M, w if scale is None else w * scale, amp, out[:, :, ndim:], fail, ndim)
     else:
-        _launch("flux_noise", M, g, w, amp, out, fail)
+        _launch("flux_noise", M, g, w, amp, out, fail, scale)
     return out
 
 
@@ -455,7 +491,7 @@ def _strides(t: Optional[torch.Tensor], ndim: int) -> List[int]:
 
 
 def _launch(op: str, M: torch.Tensor, g: Optional[torch.Tensor], w: Optional[torch.Tensor], amp: Optional[Amp],
-            out: torch.Tensor, fail: Optional[CellFailures]) -> None:
+            out: torch.Tensor, fail: Optional[CellFailures], scale: Optional[torch.Tensor] = None) -> None:
     B, n = int(M.shape[0]), int(M.shape[1])
     ndim = M.dim() - 3
     grid = [int(s) for s in M.shape[3:]]
@@ -474,7 +510,8 @@ def _launch(op: str, M: torch.Tensor, g: Optional[torch.Tensor], w: Optional[tor
         sizes = grid + [1] * (3 - ndim)
         head = [M, 0 if g is None else g, 0 if w is None else w, out, a_ptr, a_stride, a_bits,
                 0 if packed is None else packed]
-        tail = [ncell, *sizes[1:], *_strides(M, ndim), *_strides(g, ndim), *_strides(w, ndim), *_strides(out, ndim)]
+        tail = [ncell, *sizes[1:], *_strides(M, ndim), *_strides(g, ndim), *_strides(w, ndim), *_strides(out, ndim),
+                0 if scale is None else scale, *_scale_strides(scale, B, grid)]
         fn = ks.functions[_kernel_name(op, ncell > _IDX32_MAX)]
         for b0 in range(0, B, _ROWS_PER_LAUNCH):
             rows = min(_ROWS_PER_LAUNCH, B - b0)

@@ -42,7 +42,17 @@ dimensions (``depth``). What changes is only how a step is executed:
   :func:`~aipf.rollout.cell_matrix.matrix_ops_rule` from the species, axes, dtype and device alone; elsewhere,
   and always on ``rhs="model"``, the batched ``cholesky_ex`` and ``einsum`` products. The two agree at round-off;
   a failed factor is reported as above, at the same cell. ``info["matrix_ops"]`` (``"kernel"`` or ``"torch"``)
-  and ``info["matrix_ops_why"]`` record the choice.
+  and ``info["matrix_ops_why"]`` record the choice. A ``kbt_field``'s per-cell factor of the noise draw is
+  applied in these products, not as a product of its own.
+* **The per-mode products.** On the fused path, the gradient stage in Fourier space (``W h`` and ``i k``) and the
+  update ``A_inv (h + dt F + MH h + dt n)`` from the forward transforms of the flux and the noise field (the
+  divergences, the noise filter and the ``k = 0`` rule included) run by :mod:`aipf.rollout.mode_update`: on CUDA
+  one generated kernel per mode for each, for float32 and float64 up to
+  :data:`~aipf.rollout.mode_update.MODE_KERNEL_MAX_N` species, chosen by
+  :func:`~aipf.rollout.mode_update.mode_ops_rule` from the species, axes, dtype and device alone, with the
+  operators ``A_inv`` and ``MH`` (and ``W``) stored real, half the memory, as their imaginary parts are zero;
+  elsewhere, and always on ``rhs="model"``, the torch expressions, bit for bit the step's former ones. The two
+  agree at round-off. ``info["mode_ops"]`` and ``info["mode_ops_why"]`` record the choice.
 * **The right-hand side.** ``rhs="model"`` calls the model's ``forward`` on the batch. ``rhs="fused"``
   evaluates ``div(M grad(mu_loc + W * rho))`` itself: ``mu_loc`` and ``M`` once per step from one per-cell
   function, ``W(k)`` frozen per row, the FFTs batched over directions and fields, ``M`` reused for the
@@ -75,24 +85,26 @@ dimensions (``depth``). What changes is only how a step is executed:
   the frames, the others ``None``. The model is sent to the workers with :func:`torch.save`, so it must
   pickle (a class importable by module path). A split box refuses ``rhs="model"``, ``graph=True`` and the
   batched bound refresh.
-* **Chunks.** ``cell_chunk="auto"`` (the default) leaves a box whole where it fits in the GPU's memory and
-  otherwise evaluates its per-cell functions in chunks of whole ``x`` planes, which lets larger grids run (on
-  one GPU through the slab loop in this process). The choice is :func:`auto_cell_chunk`'s: an estimate of the
-  unchunked run's peak memory from the grid, the batch, the species and the model's structure, against
-  :data:`AUTO_CHUNK_MEMORY_SHARE` of the GPU's total memory (never what is free at the time), so the same call
-  chunks the same way on the same kind of GPU. An int sets the chunk (the largest number of cells per
-  evaluation, rounded down to whole ``x`` planes and at least one plane), ``None`` never chunks; a batch of several boxes is never chunked. Chunks of 2^20 cells changed no bit of the slab loop
-  (measured on an H200: two published models, the cell kernels and the models' own functions, one GPU and
-  two, five steps), nor did single planes with the cell kernels (one of the two models); with the models'
-  own functions single planes of 256 cells changed the last bits (the networks' matrix products then see
-  fewer rows), as any chunk can on the CPU. On one GPU, though, a chunked box runs the slab loop instead of
-  the engine, which agrees with the engine at float32 round-off (at most 2.8e-7 relative over those five
-  steps). ``info["cell_chunk"]`` is the chunk used and ``info["cell_chunk_why"]`` why, with the estimate
-  (``memory_estimate``) and the GPU's ``memory_total``. A box that ``"auto"`` would chunk but whose options the
-  slab loop does not run (``rhs="model"``, ``graph=True``, ``cell_fn="compile"``, the batched bound refresh, or a
-  model whose drift the fused right-hand side is not) raises :class:`torch.cuda.OutOfMemoryError` before
-  anything runs, naming ``cell_chunk``: change the option, or give ``cell_chunk=None`` to run the box whole
-  anyway.
+* **Chunks.** ``cell_chunk="auto"`` (the default) leaves a box whole where it fits in the GPU's memory and otherwise
+  evaluates its per-cell functions in chunks of whole ``x`` planes, which lets larger grids run (on one GPU through the
+  slab loop in this process). The choice is :func:`auto_cell_chunk`'s: an estimate of the unchunked run's peak memory
+  from the grid, the batch, the species and the model's structure, against :data:`AUTO_CHUNK_MEMORY_SHARE` of the GPU's
+  total memory (never what is free at the time), so the same call chunks the same way on the same kind of GPU. An int
+  sets the chunk (the largest number of cells per evaluation, rounded down to whole ``x`` planes and at least one
+  plane), ``None`` never chunks; a batch of several boxes is never chunked. Chunks of 2^20 cells changed no bit of the
+  per-cell evaluation (measured on an H200: two published models, the cell kernels and the models' own functions, one
+  GPU and two, five steps), nor did single planes with the cell kernels (one of the two models); with the models' own
+  functions single planes of 256 cells changed the last bits (the networks' matrix products then see fewer rows), as any
+  chunk can on the CPU. A chunked box also transforms the step's flux and noise one channel at a time, which bounds its
+  peak memory and on some grids changes the last bits (the transform's rounding can depend on how many channels it takes
+  together). On one GPU, though, a chunked box runs the slab loop instead of the engine, which agrees with the engine at
+  float32 round-off (the published H/He model at 480^3 cells with both fields, chunks of 2^20 cells, five steps: within
+  1.4e-7 of the largest Fourier mode, the ``k = 0`` mode bit for bit). ``info["cell_chunk"]`` is the chunk used and
+  ``info["cell_chunk_why"]`` why, with the estimate (``memory_estimate``) and the GPU's ``memory_total``. A box that
+  ``"auto"`` would chunk but whose options the slab loop does not run (``rhs="model"``, ``graph=True``,
+  ``cell_fn="compile"``, ``bound_eig="batched"`` or an ``eig_method`` other than ``"auto"`` whatever ``m_stab`` is, or a
+  model whose drift the fused right-hand side is not) raises :class:`torch.cuda.OutOfMemoryError` before anything runs,
+  naming ``cell_chunk``: change the option, or give ``cell_chunk=None`` to run the box whole anyway.
 
 The per-cell function of the fused path is a hook, ``cell_fn(rho, kBT, T) -> (mu_loc, M_or_None)``: ``rho``
 ``(B, n, *grid)`` real, channel second, contiguous; ``kBT`` and ``T`` ``(B,)``; ``mu_loc`` what
@@ -210,11 +222,12 @@ from aipf.spectral import (CHANNEL_LAST, CHANNEL_SECOND, DC, FLUX_EINSUM, MATRIX
 
 from . import cell_matrix
 from . import imex as _imex
+from . import mode_update
 from .noise import NOISE_EVAL_FRAC, check_noise_eval
 
 __all__ = ["SpeedUpSPDE", "FusedDrift", "rollout_speedup", "RHS_MODES", "BOUND_EIG_MODES", "CELL_FN_MODES", "EIG_METHODS",
            "CELL_KERNEL_MAX_WORK", "cell_work", "largest_eigenvalue", "jacobi_largest", "CELL_CHUNK_MODES",
-           "AUTO_CHUNK_MEMORY_SHARE", "AUTO_CELL_CHUNK", "RUN_BYTES_PER_CELL", "auto_cell_chunk",
+           "AUTO_CHUNK_MEMORY_SHARE", "CHUNKED_WARN_SHARE", "AUTO_CELL_CHUNK", "RUN_BYTES_PER_CELL", "auto_cell_chunk",
            "PRECISION_MODES", "SETUP_CHECK_MAX_CELLS", "SETUP_CHECK_CROP"]
 
 _LOG = logging.getLogger(__name__)
@@ -702,29 +715,53 @@ def cell_fn_rule(model) -> dict:
 #: number of cells per evaluation, in whole ``x`` planes, at least one) or ``None`` (never chunked).
 CELL_CHUNK_MODES = ("auto",)
 
-#: Peak bytes per cell of one process's unchunked run in float32 (twice that in float64), ``a + b n + c n^2 +
-#: d K`` for ``n`` species and ``K`` the activations the model's largest local net keeps for its reverse pass
-#: (:func:`cell_activations`): ``"engine"`` for the one-GPU engine (per box of its batch), ``"slab"`` for one
-#: GPU's slab of a box split over several. Fitted to the peak PyTorch's allocator reported on an H200 (fp32,
-#: 192^3 cells, one box, noise on, the model's own per-cell functions) over ten synthetic models of 1-6
-#: species with nets of width 16-128 (every one within 1.5%); the two published two-species models measured
-#: 1% and 11% below it. The cell kernels take less on a split box (one published model: 688 bytes per cell
-#: against the 840 of its own functions), so the estimate is an upper bound there.
-RUN_BYTES_PER_CELL = {"engine": (51, 49, 34, 10), "slab": (29, 39, 25, 10)}
+#: Peak bytes per cell of one process's run in float32 (twice that in float64), ``a + b n + c n^2 + d K`` for
+#: ``n`` species and ``K`` the activations the model's largest local net keeps for its reverse pass
+#: (:func:`cell_activations`): ``"engine"`` for the one-GPU engine unchunked (per box of its batch), ``"slab"``
+#: for one GPU's slab of a box split over several, unchunked; ``"chunked"`` for the slab loop with the per-cell
+#: functions in chunks, where ``a + b n + c n^2`` counts the arrays over the whole box (or slab) and ``d K`` the
+#: activations of one chunk, per cell of the chunk. Fitted to the peak above what was allocated before the call
+#: that PyTorch's allocator reported on an H200 (fp32, one box, the model's own per-cell functions) over ten
+#: synthetic models of 1-6 species with nets of width 16-128, noise on. ``"engine"``: the engine at 192^3 cells
+#: (every toy within 0.4%; at 320^3 they took up to 29% less). ``"slab"``: the slab loop on one GPU in one chunk,
+#: a stand-in for one GPU's slab of a split box, at 192^3 and 320^3 cells (every toy within 0.4%). Split over two
+#: H200s at 192^3, the ranks of most toys took 0.3-8.5% less than this; those with nets of width 16 took more (628
+#: and 665 bytes per cell of the rank's slab against 398 and 505), from about 2.2 GB per GPU that
+#: ``m_stab="max"`` takes at setup whatever the slab (the mobility's eigenvalues, in batches of 2^19 cells),
+#: which weighs little on a larger slab: at 256^3 and 320^3 the two took 1.3% and 3.5% less than this. The
+#: published two-species models (H/He with noise, Fe/B deterministic with ``m_stab="mean"``) took 0.6-12% less
+#: than ``"engine"`` and ``"slab"``. ``"chunked"``: the toys at 320^3 cells with one ``x`` plane per chunk (its
+#: whole-box part 0.3-25% above their peaks) and the published H/He model at 832^3 on one GPU and at 1000^3 and
+#: 1056^3 on two, with and without a per-cell kBT and an external potential (its whole-box part 0.1-25% above; a
+#: rank of the box on two GPUs held 9-10% more per cell than the box on one, counting the rank's state, which
+#: the one-GPU figures leave out, and 4-5% more without it). Smaller boxes held more per cell (fixed costs, and
+#: the engine's setup check covers the whole box up to :data:`SETUP_CHECK_MAX_CELLS`), but they are far from a
+#: GPU's memory. The cell kernels take less on the engine and on an unchunked split box (the published H/He
+#: model took 185-241 bytes per cell above the state on one GPU and 688-712 per cell of a rank's slab on two), so
+#: the estimates are upper bounds there.
+RUN_BYTES_PER_CELL = {"engine": (17, 49, 20, 10), "slab": (15, 41, 22, 10), "chunked": (1, 91, 5, 10)}
 
 #: ``cell_chunk="auto"`` leaves a box unchunked while the estimated peak of one process's run
 #: (:data:`RUN_BYTES_PER_CELL`) is at most this share of the GPU's total memory, and chunks it above. The
 #: share leaves room for what the estimate does not count: the allocator's cached blocks and the CUDA
-#: context. On an H200 the one-GPU engine ran a published model at 496^3 cells (0.75 of the memory by the
-#: estimate) and ran out of memory at 512^3 (0.83).
+#: context. On H200s the chunked slab loop of the published H/He model with both fields finished at 832^3 cells
+#: on one GPU and at 1056^3 on two, with 0.75-0.8 of each GPU's memory allocated at the peak (0.96-0.98
+#: reserved), and ran out of memory at 864^3 on one and at 1080^3 on two.
 AUTO_CHUNK_MEMORY_SHARE = 0.7
+
+#: A chunked run whose estimate (``RUN_BYTES_PER_CELL["chunked"]``) is above this share of the GPU's total memory
+#: is chunked with a :class:`RuntimeWarning` that it may run out of memory. On H200s the chunked slab loop of the
+#: published H/He model with both fields finished at estimates of 0.82 (832^3 cells on one GPU) and 0.83 (1056^3 on
+#: two) of a GPU's memory and ran out of memory at 0.91 (864^3 on one) and 0.89 (1080^3 on two); without fields it
+#: finished at up to 0.95 and ran out at 1.01.
+CHUNKED_WARN_SHARE = 0.85
 
 #: The largest chunk ``cell_chunk="auto"`` takes (cells per evaluation of the per-cell functions); smaller,
 #: in powers of two, where the activations of a chunk would exceed :data:`AUTO_CHUNK_NET_SHARE` of the memory.
 AUTO_CELL_CHUNK = 2 ** 23
 
 #: The share of the GPU's total memory the activations of one chunk may take (``d K`` bytes per cell of
-#: :data:`RUN_BYTES_PER_CELL`).
+#: ``RUN_BYTES_PER_CELL["chunked"]``).
 AUTO_CHUNK_NET_SHARE = 1 / 16
 
 
@@ -750,8 +787,9 @@ def cell_activations(model) -> int:
 
 
 def run_bytes_per_cell(where: str, n: int, activations: int, itemsize: int = 4) -> float:
-    """The estimated peak bytes per cell of :data:`RUN_BYTES_PER_CELL` (``where`` ``"engine"`` or ``"slab"``) for
-    ``n`` species, ``activations`` (:func:`cell_activations`) and a state of ``itemsize`` bytes per real."""
+    """The estimated peak bytes per cell of :data:`RUN_BYTES_PER_CELL` (``where`` ``"engine"``, ``"slab"`` or
+    ``"chunked"``) for ``n`` species, ``activations`` (:func:`cell_activations`) and a state of ``itemsize`` bytes
+    per real."""
     a, b, c, d = RUN_BYTES_PER_CELL[where]
     return (a + b * n + c * n * n + d * activations) * itemsize / 4
 
@@ -779,10 +817,10 @@ def auto_cell_chunk(model, grid: Sequence[int], n: int, B: int, n_gpus: int, tot
     :class:`torch.cuda.OutOfMemoryError`, which names the option and ``cell_chunk=None``, the way to run the box
     whole anyway. Off a CUDA device (``total_memory`` ``None``) nothing is chunked. Chunks bound only the
     networks' activations: where the chunked run's own estimate (the slab loop's whole-box arrays and one chunk's
-    activations, ``memory_estimate_chunked``) is above the share too, the box is still chunked, with a
-    :class:`RuntimeWarning` and a note in the reason that names an ``n_gpus`` to split it over. ``record`` holds
-    ``cell_chunk``, the reason (``cell_chunk_why``), the estimate in bytes (``memory_estimate``),
-    ``memory_total``, ``memory_share`` and ``cell_activations``."""
+    activations by ``RUN_BYTES_PER_CELL["chunked"]``, ``memory_estimate_chunked``) is above the share too, the box
+    is still chunked, with a :class:`RuntimeWarning` and a note in the reason that names an ``n_gpus`` to split it
+    over. ``record`` holds ``cell_chunk``, the reason (``cell_chunk_why``), the estimate in bytes
+    (``memory_estimate``), ``memory_total``, ``memory_share`` and ``cell_activations``."""
     rec = {"memory_estimate": None, "memory_total": total_memory, "memory_share": AUTO_CHUNK_MEMORY_SHARE}
     if total_memory is None:
         return None, {"cell_chunk": None, "cell_chunk_why": "auto: not on CUDA devices, nothing chunked", **rec}
@@ -810,19 +848,21 @@ def auto_cell_chunk(model, grid: Sequence[int], n: int, B: int, n_gpus: int, tot
             f"run cannot be chunked: {refusal}. Change that option, or give cell_chunk=None to run the box whole "
             f"anyway (it may run out of memory)")
     chunk = AUTO_CELL_CHUNK
-    per_chunk_cell = RUN_BYTES_PER_CELL[where][3] * max(K, 1) * itemsize / 4
+    per_chunk_cell = RUN_BYTES_PER_CELL["chunked"][3] * max(K, 1) * itemsize / 4
     while chunk > 1 and chunk * per_chunk_cell > AUTO_CHUNK_NET_SHARE * total_memory:
         chunk //= 2
     why = (f"auto: {size}, above {AUTO_CHUNK_MEMORY_SHARE}: the per-cell functions run in chunks of {chunk} "
            f"cells")
     # chunks bound the networks' activations only: the slab loop's whole-box arrays stay
-    chunked = int(cells * run_bytes_per_cell("slab", n, 0, itemsize) + min(chunk, cells) * per_chunk_cell)
+    chunked = int(cells * run_bytes_per_cell("chunked", n, 0, itemsize) + min(chunk, cells) * per_chunk_cell)
     rec["memory_estimate_chunked"] = chunked
-    if chunked > limit:
-        more = max(2, math.ceil(chunked * max(int(n_gpus), 1) / limit))
+    warn_at = CHUNKED_WARN_SHARE * total_memory
+    if chunked > warn_at:
+        more = max(2, math.ceil(chunked * max(int(n_gpus), 1) / warn_at))
         note = (f"; even chunked the run's estimate, {chunked / 1e9:.1f} GB per GPU, is "
-                f"{chunked / total_memory:.2f} of the GPU's memory, above {AUTO_CHUNK_MEMORY_SHARE}, so it may "
-                f"run out of memory: split the box over more GPUs (n_gpus={more} or more)")
+                f"{chunked / total_memory:.2f} of the GPU's memory, above {CHUNKED_WARN_SHARE}, so it may "
+                f"run out of memory (the estimate is an upper bound); if it does, split the box over more GPUs "
+                f"(n_gpus={more} or more)")
         warnings.warn("cell_chunk='auto'" + note, RuntimeWarning, stacklevel=3)
         why += note
     return chunk, {"cell_chunk": chunk, "cell_chunk_why": why, **rec}
@@ -954,6 +994,15 @@ def noise_output(M: torch.Tensor, w: torch.Tensor, amp, matrix_ops: str) -> torc
     return torch.empty_strided(tuple(z.shape), z.stride(), dtype=w.dtype, device=w.device)
 
 
+def real_if_real(A: torch.Tensor) -> torch.Tensor:
+    """``A`` stored real (:func:`aipf.rollout.mode_update.real_operator`, half the memory) where its imaginary part
+    is zero, else ``A`` as it is; reads ``A`` on the host, so call it when the operator is built."""
+    try:
+        return mode_update.real_operator(A)
+    except ValueError:
+        return A
+
+
 class FusedDrift:
     """The fused right-hand side's spectral part, ``F_hat = i k . FFT[M grad(mu_loc + W * rho)]``, apart from
     the per-cell evaluation (``cell_fn``) and from the semi-implicit update, so that the same object can run on
@@ -967,17 +1016,28 @@ class FusedDrift:
     The per-cell products ``M grad(mu)`` (and the noise ``amp L w`` of :meth:`flux_and_noise`) run by
     :mod:`aipf.rollout.cell_matrix` with ``matrix_ops`` (``"kernel"``: the generated kernels; ``"torch"``: the
     batched ``einsum`` and ``cholesky_ex`` products), which the caller takes from
-    :func:`~aipf.rollout.cell_matrix.matrix_ops_rule`."""
+    :func:`~aipf.rollout.cell_matrix.matrix_ops_rule`. The gradient stage in Fourier space (``W h`` and
+    ``i k``) runs by :func:`aipf.rollout.mode_update.grad_mu_hat` with ``mode_ops`` (``"kernel"``: one generated
+    kernel per mode, ``W`` stored real where its imaginary part is zero; ``"torch"``: the expressions above), which
+    the caller takes from :func:`~aipf.rollout.mode_update.mode_ops_rule`. ``per_direction``: the inverse transform
+    of the gradient one direction at a time into one buffer, so that the transform's copy of its input and its work
+    space hold one direction rather than all of them (less memory at the step's peak, one more pass over the
+    gradient; the slab loop takes it)."""
 
     def __init__(self, ops, W: torch.Tensor, km: List[torch.Tensor], centre: Optional[torch.Tensor],
-                 dc_mask: torch.Tensor, matrix_ops: str = "torch"):
+                 dc_mask: torch.Tensor, matrix_ops: str = "torch", mode_ops: str = "torch",
+                 per_direction: bool = False):
         if matrix_ops not in cell_matrix.MATRIX_OPS_MODES:
             raise ValueError(f"matrix_ops must be one of {list(cell_matrix.MATRIX_OPS_MODES)}, got {matrix_ops!r}")
+        if mode_ops not in mode_update.MODES:
+            raise ValueError(f"mode_ops must be one of {list(mode_update.MODES)}, got {mode_ops!r}")
+        if mode_ops == "kernel":
+            W = real_if_real(W)
         self.ops, self.W, self.km, self.centre, self.dc_mask = ops, W, km, centre, dc_mask
-        self.matrix_ops = matrix_ops
+        self.matrix_ops, self.mode_ops = matrix_ops, mode_ops
+        self.per_direction = bool(per_direction)
         self.ndim = len(km)
         self.N = math.prod(ops.grid)
-        self.ik = [1j * k for k in km]
 
     def flux(self, h: torch.Tensor, mu: torch.Tensor, M: torch.Tensor,
              out: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -990,34 +1050,35 @@ class FusedDrift:
         return cell_matrix.cell_flux(M, grad_mu, out, self.matrix_ops)
 
     def flux_and_noise(self, h: torch.Tensor, mu: torch.Tensor, M: torch.Tensor, w: torch.Tensor, amp,
-                       out: torch.Tensor, fail: Optional["cell_matrix.CellFailures"]) -> torch.Tensor:
+                       out: Optional[torch.Tensor], fail: Optional["cell_matrix.CellFailures"],
+                       scale: Optional[torch.Tensor] = None) -> torch.Tensor:
         """The flux of :meth:`flux` into ``out[:, :, :ndim]`` and the noise field ``amp L w``, ``L L^T = M + 1e-12
         I`` per cell, into ``out[:, :, ndim:]`` (``out`` ``(B, n, 2 ndim, *grid)``, the buffer one transform then
-        takes), from one read of ``M`` (:func:`~aipf.rollout.cell_matrix.cell_flux_noise`); ``w`` the raw draw
-        ``(B, n, ndim, *grid)``, ``amp`` a number or one per row, the factor's failures into ``fail``. Returns
-        ``out``."""
+        takes; ``None``: a new contiguous one, allocated once the gradient is built, so that the two are not held
+        together with the gradient's spectrum), from one read of ``M``
+        (:func:`~aipf.rollout.cell_matrix.cell_flux_noise`); ``w`` the raw draw ``(B, n, ndim, *grid)``, times
+        ``scale`` (``(B, 1, 1, *grid)``, a ``kbt_field``'s factor) where given, ``amp`` a number or one per row, the
+        factor's failures into ``fail``. Returns ``out``."""
         grad_mu = self._grad_mu(h, mu)
-        return cell_matrix.cell_flux_noise(M, grad_mu, w, amp, out, fail, self.matrix_ops)
+        if out is None:
+            B, n, ndim = grad_mu.shape[:3]
+            out = torch.empty((B, n, 2 * ndim, *grad_mu.shape[3:]), dtype=grad_mu.dtype, device=grad_mu.device)
+        return cell_matrix.cell_flux_noise(M, grad_mu, w, amp, out, fail, self.matrix_ops, scale=scale)
 
     def _grad_mu(self, h: torch.Tensor, mu: torch.Tensor) -> torch.Tensor:
-        """``grad(mu_loc + W * rho)`` ``(B, n, ndim, *grid)``."""
-        ops, N, ndim = self.ops, self.N, self.ndim
-        # each intermediate is freed once the next exists, so that a large grid holds at most two of them
-        mu_hat = ops.rfft(mu) / N
-        if self.centre is not None:
-            c = self.centre.to(h.real.dtype).view(1, -1, *(1,) * ndim)
-            h_k = torch.where(self.dc_mask, h - c, h)
-        else:
-            h_k = h
-        kernel_term = torch.einsum("b...ij,b...j->b...i", self.W, h_k.permute(*CHANNEL_LAST[ndim]))
-        del h_k
-        mu_hat = mu_hat + kernel_term.permute(*CHANNEL_SECOND[ndim])
-        del kernel_term
-        muN = mu_hat * N
-        del mu_hat
-        gh = torch.stack([ik * muN for ik in self.ik], dim=2)                  # (B, n, ndim, *half)
-        del muN
-        return ops.irfft(gh)                                                   # (B, n, ndim, *grid)
+        """``grad(mu_loc + W * rho)`` ``(B, n, ndim, *grid)``: the transform of ``i k (mu_hat / N + W h') N``
+        (:func:`~aipf.rollout.mode_update.grad_mu_hat`)."""
+        gh = mode_update.grad_mu_hat(self.ops.rfft(mu), h, self.W, self.km, self.centre, self.dc_mask, self.N,
+                                     None, self.mode_ops)                     # (B, n, ndim, *half)
+        if not self.per_direction:
+            return self.ops.irfft(gh)                                          # (B, n, ndim, *grid)
+        first = self.ops.irfft(gh[:, :, 0])
+        out = torch.empty((*gh.shape[:3], *first.shape[2:]), dtype=first.dtype, device=first.device)
+        out[:, :, 0] = first
+        del first
+        for d in range(1, self.ndim):
+            out[:, :, d] = self.ops.irfft(gh[:, :, d])
+        return out
 
     def div(self, J_hat: torch.Tensor) -> torch.Tensor:
         """``i k . J_hat`` with ``J_hat`` ``(B, n, ndim, *half)``, as ``ops.div_hat`` sums it."""
@@ -1369,11 +1430,9 @@ class SpeedUpSPDE:
         self.T_t = cat("T_t")
         self.kBT_t = model.kB * self.T_t if hasattr(model, "kB") else self.kB * self.T_t
         self.rho_bar = torch.stack([r["rho_bar"] for r in rows])          # (B, n)
-        self.k2 = cat("k2")
         self.H_k = cat("H_k")
         self.dts = dts
         self.dt = _row_tensor(dts, B, ndim + 2, real, dev)                # for (B, *half, n, 1)
-        self.dt_c = _row_tensor(dts, B, ndim + 1, real, dev)              # for (B, n, *half)
         self.dtk2 = (torch.cat([float(d) * r["k2"] for d, r in zip(dts, rows)]))
         self.M_s = torch.stack([r["M_s"] for r in rows])                  # (B, n, n)
         # the operators keep the memory layout rollout_imex's own have (torch.linalg.inv returns its matrices
@@ -1399,26 +1458,61 @@ class SpeedUpSPDE:
                     _LOG.warning("m_stab='bound', row %d: M(rho_bar) has its eigenvalues floored; M_s is "
                                  "built from the floored matrix at every refresh", b)
         self.dc_mask = _dc_mask(rho_hat0.shape[-ndim:], ndim, dev)
-        # the per-cell flux and noise products: the generated kernels where the rule takes them (fused path only;
-        # the model's right-hand side keeps the batched products, its noise bit for bit rollout_imex's)
+        # the per-cell flux and noise products and the per-mode products of the update: the generated kernels
+        # where the rules take them (fused path only; the model's right-hand side keeps the batched products and
+        # the update's torch expressions, its noise and its steps bit for bit rollout_imex's)
         if self.rhs == "fused":
             self.matrix_ops, self.matrix_ops_why = cell_matrix.matrix_ops_rule(n, ndim, real, dev)
+            self.mode_ops, self.mode_ops_why = mode_update.mode_ops_rule(n, ndim, real, dev)
         else:
             self.matrix_ops, self.matrix_ops_why = "torch", (
                 "rhs='model': the noise factor keeps the batched cholesky_ex and einsum products of rollout_imex")
+            self.mode_ops, self.mode_ops_why = "torch", (
+                "rhs='model': the update keeps the torch expressions of rollout_imex")
+        # the kernels read the operators stored real (half the memory): each is built from a real dtL, so its
+        # imaginary part is zero, which real_operator checks once here
+        self.real_ops = False
+        if self.mode_ops == "kernel":
+            names = ["A_inv", "MH"] + (["A_pred_inv", "MH_pred"] if self.frac is not None else [])
+            stored = {k: real_if_real(getattr(self, k)) for k in names}
+            if not any(t.is_complex() for t in stored.values()):
+                self.real_ops = True
+                for k, t in stored.items():
+                    setattr(self, k, t)
+            del stored
         self._noise_fail = cell_matrix.CellFailures.empty(B, dev)
+        self._cell_slots = None
         if self.rhs == "fused":
             centre = getattr(model, "kernel_centre", None)
             self.drift = FusedDrift(self.ops, cat("W_fwd"),
                                     [torch.cat([r["km"][d] for r in rows]) for d in range(ndim)],
                                     None if centre is None else centre.to(device=dev, dtype=real),
-                                    self.dc_mask, self.matrix_ops)
+                                    self.dc_mask, self.matrix_ops, self.mode_ops)
+            if self.noisy and all(torch.equal(a, b) for a, b in zip(self.km_noise, self.drift.km)):
+                # the noise's wavenumbers are the drift's (both the scheme's grid): one copy
+                self.km_noise = self.drift.km
+        # what the rows' setup built and the batch now holds concatenated (the per-row operators, kernels and
+        # wavenumbers) is not kept twice; a row keeps what rollout_imex's own refresh reads
+        for r in rows:
+            for k in ("A_inv", "MH", "A_pred_inv", "MH_pred", "W_fwd", "km", "km_noise", "filt", "boxes", "Hb",
+                      "ks", "M_s", "W_white", "M_ref", "M_bar"):
+                r.pop(k, None)
         # device-side checks: the first step (1-based; 0 = never) at which each one failed, per row, and
         # what the message needs
         self.fail_step = {k: torch.zeros(B, dtype=torch.int64, device=dev) for k in _CHECKS}
         self.fail_val = {k: torch.zeros(B, 2, dtype=torch.float64, device=dev) for k in _CHECKS}
         self.step_t = torch.zeros((), dtype=torch.int64, device=dev)
         self.r_used_max = torch.zeros(B, dtype=torch.float64, device=dev)
+
+    def _keep_for_refresh(self, eager: bool, batched: bool) -> None:
+        """Free what no refresh of this run reads: the batched refresh reads ``H_k`` and ``dt k^2``, rollout_imex's
+        own refresh (``eager``) each row's ``H_k``, ``W(k)`` and ``k^2``."""
+        if not batched:
+            self.H_k = self.dtk2 = None
+        if not eager:
+            for r in self.rows:
+                for k in ("H_k", "W_k", "k2"):
+                    r.pop(k, None)
 
     def _build_fields(self, Ts: Sequence[float]) -> _Fields:
         """The run's :class:`_Fields` from the validated fields, in ``rollout_imex``'s order: per row the noise's
@@ -1512,12 +1606,14 @@ class SpeedUpSPDE:
             E = torch.einsum("bij,b...jk->b...ik", M_s, self.H_k)
         dtL = self.dtk2 * E
         eye = _imex._identity(n, self.device, real)
-        A_inv = self._inverse(eye + dtL).to(cplx)
-        MH = dtL.to(cplx)
+        # stored as the engine keeps them: real for the per-mode kernels (dtL is real), else complex
+        store = (lambda t: t) if self.real_ops else (lambda t: t.to(cplx))
+        A_inv = store(self._inverse(eye + dtL))
+        MH = store(dtL)
         if self.frac is None:
             return A_inv, MH, None, None
-        A_pred_inv = self._inverse(eye + self.frac * dtL).to(cplx)
-        return A_inv, MH, A_pred_inv, (self.frac * dtL).to(cplx)
+        A_pred_inv = store(self._inverse(eye + self.frac * dtL))
+        return A_inv, MH, A_pred_inv, store(self.frac * dtL)
 
     def _inverse(self, A):
         if A.shape[-1] == 2:
@@ -1588,12 +1684,18 @@ class SpeedUpSPDE:
             if not torch.equal(now, row["rho_bar"]):
                 row["rho_bar"] = now
                 row["H_k"] = row["W_k"] + _imex.local_hessian(model, now, row["kBT"])
-                self.H_k[b:b + 1].copy_(row["H_k"])
+                if self.H_k is not None:
+                    self.H_k[b:b + 1].copy_(row["H_k"])
                 self.rho_bar[b].copy_(now)
             M_s = _imex._frozen_mobility(model, h, row["ops"], row["T_t"], row["rho_bar"], n, ndim,
                                          self.m_stab, self.hook, self.bound_margin, None, step)
             A_inv, MH, A_pred_inv, MH_pred = _imex._operators(
                 M_s, row["H_k"], row["k2"], self.dts[b], n, self.device, self.real, self.cplx, self.frac)
+            if self.real_ops:
+                # rollout_imex's operators are a real dtL made complex: their real parts are the operators
+                A_inv, MH = A_inv.real, MH.real
+                if self.frac is not None:
+                    A_pred_inv, MH_pred = A_pred_inv.real, MH_pred.real
             self.M_s[b].copy_(M_s)
             self.A_inv[b:b + 1].copy_(A_inv)
             self.MH[b:b + 1].copy_(MH)
@@ -1608,10 +1710,11 @@ class SpeedUpSPDE:
         return ws[0] if self.B == 1 else torch.cat(ws)
 
     def _zeta(self, M, w, kind: str):
-        """``amp L w``, ``L L^T = M + 1e-12 I`` per cell; ``M`` ``(B, n, n, *grid)``; a failed factor flagged as
-        ``kind``."""
+        """``amp L w``, ``L L^T = M + 1e-12 I`` per cell, ``w`` the raw draw times a ``kbt_field``'s per-cell factor
+        where one is given (in the products, as rollout_imex scales its draw); ``M`` ``(B, n, n, *grid)``; a failed
+        factor flagged as ``kind``."""
         out = noise_output(M, w, self.amp, self.matrix_ops)
-        cell_matrix.cell_noise(M, w, self.amp, out, self._noise_fail, self.matrix_ops)
+        cell_matrix.cell_noise(M, w, self.amp, out, self._noise_fail, self.matrix_ops, scale=self._fields.w_scale)
         self._flag_noise_factor(kind)
         return out
 
@@ -1639,7 +1742,7 @@ class SpeedUpSPDE:
     def _hermitianize(self, h):
         ops, N = self.ops, self.N
         dc = h[DC[self.ndim]].real.to(h.dtype)                                 # (B, n), Im = 0
-        out = ops.rfft(ops.irfft(h * N)) / N
+        out = ops.rfft(ops.irfft(h * N)).div_(N)
         return torch.where(self.dc_mask, dc.view(self.B, self.n, *(1,) * self.ndim), out)
 
     def _nearest_on_domain(self, p):
@@ -1750,13 +1853,26 @@ class SpeedUpSPDE:
         k = self._fields.kbt_cells
         return {} if k is None else {"cell_kbt": k}
 
+    def _run_cell_slots(self) -> Optional[torch.Tensor]:
+        """The per-cell slots of a ``kbt_field`` built once for the run, where the step's per-cell function takes
+        them (``cell_slots``, :meth:`aipf.rollout.cell_kernels.CellFn.cell_slots`): the field is the same at every
+        step, so its slots are too. ``None`` otherwise (the function is handed ``cell_kbt``)."""
+        k = self._fields.kbt_cells
+        build = getattr(self.cell_fn, "cell_slots", None)
+        if k is None or self.rhs != "fused" or not callable(build):
+            return None
+        return build(k)
+
     def _cells(self, cell_fn, rho):
         """``(mu_loc, M)`` of the fused path's per-cell function on ``rho`` with the fields, as ``rollout_imex``'s
         pointwise ``mu`` reads them: the per-cell ``kBT`` handed to it as ``cell_kbt`` (:meth:`_cell_kw`; the
-        model's functions and the cell kernel take it alike), then ``v_ext`` added to its ``mu_loc`` out of
-        place, a separately rounded add."""
+        model's functions and the cell kernel take it alike), or the run's slots of it
+        (:meth:`_run_cell_slots`) to the step's function where it takes them, then ``v_ext`` added to its
+        ``mu_loc`` out of place, a separately rounded add."""
         f = self._fields
-        mu, M = cell_fn(rho, self.kBT_t, self.T_t, **self._cell_kw())
+        slots = self._cell_slots
+        kw = {"cell_slots": slots} if slots is not None and cell_fn is self.cell_fn else self._cell_kw()
+        mu, M = cell_fn(rho, self.kBT_t, self.T_t, **kw)
         if f.v_rows is not None:
             # (B * ncell, n) cells by species, seen as (B, n, *grid): the layout of the model's own mu_loc
             mu = mu + f.v_rows.view(self.B, *self.grid, self.n).permute(*CHANNEL_SECOND[self.ndim])
@@ -1771,42 +1887,77 @@ class SpeedUpSPDE:
     def _step(self, refresh: bool) -> torch.Tensor:
         """One step from ``self.state`` up to the state projection (Hermitian already); ``refresh``: re-freeze
         ``M_s`` (batched bound) first."""
+        if self.rhs != "fused":
+            return self._step_model(refresh)
+        ops, N, ndim, drift, mode = self.ops, self.N, self.ndim, self.drift, self.mode_ops
+        h = self.state
+        rho = ops.irfft(h * N)
+        mu, M = self._cells(self.cell_fn, rho)
+        if M is None:
+            M = self._mobility(rho)
+        del rho
+        if refresh:
+            self._refresh_batched(M)
+        # the update A_inv (h + dt F + MH h + dt n) from the forward transforms of the flux (and of the noise
+        # field), each divided by N in place (mode_update.imex_update: one kernel per mode, or the torch
+        # expressions)
+        if not self.noisy:
+            fh = ops.rfft(drift.flux(h, mu, M)).div_(N)
+            del mu, M
+            new = mode_update.imex_update(h, fh, drift.km, None, None, self.dc_mask, self.MH, self.A_inv, self.dt,
+                                          None, mode, noise=False)
+            return self._hermitianize(new)
+        w = self._draw()
+        if self.frac is None:
+            # Ito: the flux and the noise field written into one buffer (the generated kernels read M once for
+            # both), which one transform takes
+            JZ = drift.flux_and_noise(h, mu, M, w, self.amp, None, self._noise_fail, scale=self._fields.w_scale)
+            del mu, M, w
+            self._flag_noise_factor("chol")
+            fh = ops.rfft(JZ)
+            del JZ
+            fh.div_(N)
+        else:
+            # a noise_eval predictor: the flux's transform, the predicted state from it and the noise at the start
+            # of the step, the noise field at the predicted state's mobility; both transforms into one buffer
+            fh = torch.empty((self.B, self.n, 2 * ndim, *h.shape[2:]), dtype=self.cplx, device=self.device)
+            torch.div(ops.rfft(drift.flux(h, mu, M)), N, out=fh[:, :, :ndim])
+            del mu
+            zeta0 = self._zeta(M, w, "chol")
+            del M
+            n0_hat = self._noise_div_hat(zeta0)
+            del zeta0
+            star = mode_update.imex_update(h, fh, drift.km, None, None, self.dc_mask, self.MH_pred, self.A_pred_inv,
+                                           self.fdt, None, mode, noise=False)
+            rho_amp = ops.irfft((star + self.fdt_c * n0_hat) * N)
+            del star, n0_hat
+            M_amp = self._mobility(rho_amp.clamp(min=self.amp_floor))
+            del rho_amp
+            zeta = self._zeta(M_amp, w, "chol_pred")
+            del M_amp, w
+            for d in range(ndim):
+                torch.div(ops.rfft(zeta[:, :, d]), N, out=fh[:, :, ndim + d])
+            del zeta
+        new = mode_update.imex_update(h, fh, drift.km, self.km_noise, self.filt, self.dc_mask, self.MH, self.A_inv,
+                                      self.dt, None, mode, noise=True)
+        del fh
+        return self._hermitianize(new)
+
+    def _step_model(self, refresh: bool) -> torch.Tensor:
+        """:meth:`_step` on the model's right-hand side: its forward, rollout_imex's noise and update."""
         ops, N, ndim = self.ops, self.N, self.ndim
         h = self.state
         rho = None
         M = None
-        # the noisy Ito step of the fused path transforms the flux and the noise field together
-        together = self.rhs == "fused" and self.noisy and self.frac is None
-        if self.rhs == "fused":
+        if refresh or self.noisy:
             rho = ops.irfft(h * N)
-            mu, M = self._cells(self.cell_fn, rho)
-            if M is None:
-                M = self._mobility(rho)
-            if refresh:
-                self._refresh_batched(M)
-            if not together:
-                F_hat = self.drift.div(ops.rfft(self.drift.flux(h, mu, M)) / N)
-        else:
-            if refresh or self.noisy:
-                rho = ops.irfft(h * N)
-                M = self._mobility(rho)
-            if refresh:
-                self._refresh_batched(M)
-            F_hat = self.model(h, self.boxes, self.T_t)
+            M = self._mobility(rho)
+        if refresh:
+            self._refresh_batched(M)
+        F_hat = self.model(h, self.boxes, self.T_t)
         to_last, to_second = CHANNEL_LAST[ndim], CHANNEL_SECOND[ndim]
         rh = h.permute(*to_last).unsqueeze(-1)
         w = self._draw() if self.noisy else None
-        if w is not None and self._fields.w_scale is not None:
-            w = w * self._fields.w_scale            # the per-cell kBT of the noise, as rollout_imex scales its draw
-        if together:
-            # the flux and the noise field written into one buffer (the generated kernels read M once for both)
-            JZ = torch.empty((self.B, self.n, 2 * ndim, *self.grid), dtype=self.real, device=self.device)
-            self.drift.flux_and_noise(h, mu, M, w, self.amp, JZ, self._noise_fail)
-            self._flag_noise_factor("chol")
-            fh = ops.rfft(JZ) / N
-            del JZ
-            F_hat = self.drift.div(fh[:, :, :ndim])
-            n_hat = self._noise_div_from_hat([fh[:, :, ndim + d] for d in range(ndim)])
         Fh = F_hat.permute(*to_last).unsqueeze(-1)
         if not self.noisy:
             rhs = rh + self.dt * Fh + self.MH @ rh
@@ -1820,7 +1971,7 @@ class SpeedUpSPDE:
                 M_amp = self._mobility(rho_amp.clamp(min=self.amp_floor))
                 zeta = self._zeta(M_amp, w, "chol_pred")
                 n_hat = self._noise_div_hat(zeta)
-            elif self.rhs != "fused":
+            else:
                 zeta = self._zeta(M, w, "chol")
                 n_hat = self._noise_div_hat(zeta)
             nh = n_hat.permute(*to_last).unsqueeze(-1)
@@ -2012,12 +2163,14 @@ class SpeedUpSPDE:
             self._setup(rho_hat0, boxes, T, dt, generators)
             self.state = rho_hat0.clone()
             self.cell_fn, cell_kind = self._resolve_cell_fn()
+            self._cell_slots = self._run_cell_slots()
             refresh = self.refresh_every
             # "mean" changes only where a projection moved k = 0, which rollout_imex checks on the host
             eager_refresh = refresh is not None and (
                 self.source in ("hook", "max", "mean") or
                 (self.source == _imex.BOUND and self.bound_eig_req == "exact"))
             batched_refresh = refresh is not None and self.source == _imex.BOUND and not eager_refresh
+            self._keep_for_refresh(eager_refresh, batched_refresh)
             use_graph = (self.device.type == "cuda") if self.graph_req == "auto" else bool(self.graph_req)
             if use_graph and self.device.type != "cuda":
                 raise ValueError("graph=True needs a CUDA device")
@@ -2047,7 +2200,8 @@ class SpeedUpSPDE:
                          "dtype": "fp64" if self.fp64 else "fp32", "precision": self.precision,
                          "eig_method": self.eig_method, "graph_error": self._graph_error,
                          "fields": self._field_names, "matrix_ops": self.matrix_ops,
-                         "matrix_ops_why": self.matrix_ops_why, "setup_check": self._setup_check,
+                         "matrix_ops_why": self.matrix_ops_why, "mode_ops": self.mode_ops,
+                         "mode_ops_why": self.mode_ops_why, "setup_check": self._setup_check,
                          "projection_exit": proj_exit, **self._cell_fn_info, **chunk[1]}
             traj = [self.state.to("cpu", copy=True)]
             if self.device.type == "cuda":
@@ -2297,7 +2451,7 @@ class SpeedUpSPDE:
         rows = [self._fused_row(h[b:b + 1], boxes[b:b + 1]) for b in range(self.B)]
         drift = FusedDrift(ops, torch.cat([w for w, _ in rows]),
                            [torch.cat([km[d] for _, km in rows]) for d in range(ndim)], self.drift.centre,
-                           _dc_mask(h.shape[-ndim:], ndim, dev), self.drift.matrix_ops)
+                           _dc_mask(h.shape[-ndim:], ndim, dev), self.drift.matrix_ops, self.drift.mode_ops)
         kbt, V = self._fields.kbt, self._fields.v
         return {"grid": crop, "rho": r, "h": h, "boxes": boxes, "ops": ops, "drift": drift,
                 "kbt": None if kbt is None else kbt[cells].contiguous(),
