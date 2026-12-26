@@ -473,7 +473,9 @@ def rollout_imex_slab(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float
     one ``(1, n, *modes)`` tensor per direction, divided by the number of cells), in place of ``drift`` and
     ``noise_field``; a physics with ``model_mobility(rho, T)`` has the frozen stabiliser (``"max"``,
     ``"bound"``) and the noise amplitude at the predicted state built from it (the step's ``M`` comes from
-    ``mobility``). ``frames``: ``"rank0"`` returns the
+    ``mobility``); a physics with ``begin_step(step)`` and ``raise_failures()`` (one that keeps a failed noise
+    factor on the device) has the first called at the start of each step and the second before a refresh of the
+    stabiliser, at each saved frame and at the end. ``frames``: ``"rank0"`` returns the
     saved states ``(n_saved, n, Gx, Gy, Gzr)`` on the CPU on rank 0 and ``None`` elsewhere; ``"local"`` returns
     each rank's modes of them. ``stats``, a dict, receives the number of steps in which the projection acted
     (``projection_steps``), its passes (``projection_passes``), the noise draw used, the slab sizes and
@@ -642,6 +644,9 @@ def _run(physics: SlabPhysics, ops: SlabOps, rho_hat, boxes, T_t, kBT, rho_bar, 
     # a physics that transforms the flux and the noise field together (one transform instead of two)
     together = noise is not None and frac is None and hasattr(physics, "drift_and_noise")
     amp_mobility = getattr(physics, "model_mobility", physics.mobility)
+    # a physics that keeps its failures on the device is told where a step starts and asked to raise them
+    begin_step = getattr(physics, "begin_step", None)
+    raise_failures = getattr(physics, "raise_failures", None)
 
     def save(state):
         if frames == "local":
@@ -656,7 +661,11 @@ def _run(physics: SlabPhysics, ops: SlabOps, rho_hat, boxes, T_t, kBT, rho_bar, 
     t0 = time.perf_counter()
     try:
         for step in range(1, n_steps + 1):
+            if begin_step is not None:
+                begin_step(step)
             if refresh_every is not None and step > 1 and (step - 1) % refresh_every == 0:
+                if raise_failures is not None:
+                    raise_failures()                # a failure before this refresh is raised first
                 now = ops.dc_values(rho_hat)[0].real.clone()
                 if not torch.equal(now, rho_bar):
                     rho_bar = now
@@ -718,7 +727,11 @@ def _run(physics: SlabPhysics, ops: SlabOps, rho_hat, boxes, T_t, kBT, rho_bar, 
             rho_hat = hermitianize_slab(rho_hat, ops)
             rho_hat = _project(rho_hat, ops, state_proj, state_clamp, domain, mass_restore, stats)
             if step % save_every == 0 or step == n_steps:
+                if raise_failures is not None:
+                    raise_failures()
                 traj.append(save(rho_hat))
+        if raise_failures is not None:
+            raise_failures()
     finally:
         if stream is not None:
             stream.finish()

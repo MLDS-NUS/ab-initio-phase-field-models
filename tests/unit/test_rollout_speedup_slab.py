@@ -4,8 +4,11 @@ In one process it is :func:`aipf.rollout.speedup.rollout_speedup` with the same 
 where the projection is the floor (the trust-domain projection rounds differently on the CPU, as there), for the
 published H/He and Fe/B models. Over two CPU processes (gloo, :func:`dist_checks.spawn`) it agrees with itself in
 one process at the level the reference slab physics reaches, and with the reference slab physics over the same
-processes; on two GPUs the same check runs with the cell kernel too. A model whose drift is not the fused form
-(``tests/toy_gradient_mobility_model.py``, a gradient-dependent mobility) is refused."""
+processes; on two GPUs the same check runs with the cell kernel too. The per-cell matrix products are the engine's
+(:mod:`aipf.rollout.cell_matrix`: the generated kernels on CUDA, the torch products elsewhere or where forced), and a
+failed noise factor raises the engine's message at the saved frame on the rank whose slab holds the cell, the
+others :class:`SlabRunError`. A model whose drift is not the fused form (``tests/toy_gradient_mobility_model.py``, a
+gradient-dependent mobility) is refused."""
 from __future__ import annotations
 
 import math
@@ -85,7 +88,7 @@ def test_one_process_is_the_batch_of_one_engine_bitwise(system, noise_eval):
     st = {}
     out = rollout_speedup_slab(model, h0, box, T, dt, 6, generator=gen(), cell_fn="model", stats=st,
                                **_alone(**kw))
-    assert st["cell_fn"] == "model"
+    assert st["cell_fn"] == "model" and st["matrix_ops"] == "torch"
     assert torch.equal(out, eng)
 
 
@@ -319,6 +322,35 @@ def test_cuda_one_process_with_fields_is_the_engine_bitwise(cell_fn, noise_eval)
     st = {}
     assert torch.equal(slab(8, st), eng(8))
     assert st["cell_fn"] == {"model": "model", "kernel": "cell_kernels"}[cell_fn]
+    assert st["matrix_ops"] == "kernel"
+
+
+@cuda
+@pytest.mark.parametrize("noise_eval", ["ito", "midpoint"])
+def test_cuda_one_process_with_the_torch_matrix_products_is_the_engine_bitwise(noise_eval, monkeypatch):
+    """With the matrix kernels forced off on both, the slab loop in one process and the engine run the same
+    torch products (the slab's noise factor now ``cholesky_ex`` with its failures on the device), bit for bit."""
+    from aipf.rollout import cell_matrix as cm
+    model, h0, box, T, kw = _hhe(grid=(16, 16, 16))
+    model, h0 = model.cuda(), h0.cuda()
+    kw = _with_fields(dict(kw, noise=dict(kw["noise"], noise_eval=noise_eval)), T, "both", (16, 16, 16))
+    monkeypatch.setattr(cm, "_FORCE_MATRIX_OPS", "torch")
+
+    def gen():
+        return torch.Generator("cuda").manual_seed(11)
+
+    def eng(n, info=None):
+        return rollout_speedup(model, h0, box, T, 5e-3, n, generator=gen(), rhs="fused", cell_fn="kernel", info=info,
+                               **kw)
+
+    def slab(n, stats=None):
+        return rollout_speedup_slab(model, h0, box, T, 5e-3, n, generator=gen(), cell_fn="kernel", stats=stats,
+                                    **_alone(**kw))
+    for _ in range(2):
+        eng(2), slab(2)
+    st, info = {}, {}
+    assert torch.equal(slab(8, st), eng(8, info))
+    assert st["matrix_ops"] == info["matrix_ops"] == "torch"
 
 
 @cuda
@@ -368,6 +400,11 @@ def test_two_cpu_processes_match_one_and_the_reference_slab_physics(tmp_path):
     assert dist_checks.speedup_slab_failures(res, "cpu") == []
 
 
+def test_two_cpu_processes_raise_a_failed_noise_factor_on_the_rank_that_holds_the_cell(tmp_path):
+    res = dist_checks.spawn(2, str(tmp_path), names={"noise_factor_failures"})["noise_factor_failures"]
+    assert dist_checks.noise_factor_failure_failures(res) == []
+
+
 two_gpus = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA GPUs")
 
 
@@ -376,3 +413,10 @@ def test_two_gpus_match_one_and_the_engine(tmp_path):
     res = dist_checks.spawn(2, str(tmp_path), backend="nccl", names={"speedup_slab"})["speedup_slab"]
     assert "error" not in res, res.get("error")
     assert dist_checks.speedup_slab_failures(res, "cuda") == []
+
+
+@two_gpus
+def test_two_gpus_raise_a_failed_noise_factor_on_the_rank_that_holds_the_cell(tmp_path):
+    res = dist_checks.spawn(2, str(tmp_path), backend="nccl",
+                            names={"noise_factor_failures"})["noise_factor_failures"]
+    assert dist_checks.noise_factor_failure_failures(res) == []

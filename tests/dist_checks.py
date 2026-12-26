@@ -442,6 +442,145 @@ def check_speedup_slab(dev) -> dict:
     return out
 
 
+def _factor_failing_class():
+    """:class:`FactorFailingSlab`, built on first use (the slab physics imports the package)."""
+    from aipf.rollout._multigpu.speedup_slab import SpeedUpSlabPhysics
+
+    class _FactorFailingSlab(SpeedUpSlabPhysics):
+        made: list = []
+
+        def __init__(self, model, ops, *, bad_cell: int, bad_step: int, predictor: bool = False, also=(), **kw):
+            super().__init__(model, ops, **kw)
+            self.bad = [(int(bad_cell), int(bad_step))] + [(int(c), int(s)) for c, s in also]
+            self.predictor = bool(predictor)
+            self.raised_at = None
+            type(self).made.append(self)
+
+        def _spoil(self, M):
+            """``M`` with each bad cell's matrix negated, from its bad step on, where this slab holds the cell."""
+            plane = math.prod(self.ops.real_shape[1:])
+            for cell, step in self.bad:
+                local = cell - self.ops.x0 * plane
+                if self._step < step or not 0 <= local < self.ops.n_local:
+                    continue
+                idx, rem = [], local
+                for size in reversed(self.ops.real_shape):
+                    idx.append(rem % size)
+                    rem //= size
+                M = M.clone()
+                M[(slice(None), slice(None), slice(None)) + tuple(reversed(idx))] *= -1.0
+            return M
+
+        def mobility(self, rho, T):
+            M = super().mobility(rho, T)
+            return M if self.predictor else self._spoil(M)
+
+        def model_mobility(self, rho, T):
+            M = super().model_mobility(rho, T)
+            return self._spoil(M) if self.predictor else M
+
+        def raise_failures(self):
+            try:
+                super().raise_failures()
+            except torch.linalg.LinAlgError:
+                self.raised_at = self._step
+                raise
+    return _FactorFailingSlab
+
+
+_FACTOR_FAILING = []
+
+
+def factor_failing_slab():
+    """SpeedUpSPDE's slab physics whose mobility is negated at one cell of the whole grid (``bad_cell``, C order)
+    from step ``bad_step`` on, so that the noise factor fails there, and at each further ``(cell, step)`` of
+    ``also``: the step's mobility, or with ``predictor`` the mobility at the predicted state of a ``noise_eval``
+    predictor. ``made`` lists the instances built, ``raised_at`` the step at which an instance raised the
+    failure."""
+    if not _FACTOR_FAILING:
+        _FACTOR_FAILING.append(_factor_failing_class())
+    return _FACTOR_FAILING[0]
+
+
+def check_noise_factor_failures(dev) -> dict:
+    """A noise factor that fails at one cell (its mobility negated from step 2 on) on the ranks: the rank whose slab
+    holds the cell raises the engine's ``LinAlgError`` (the cell in C order of the whole grid, the step) at the
+    first saved frame from that step on, the other ranks :class:`SlabRunError`; one process (rank 0) raises the same
+    message. The cell in the last rank's slab with the step's mobility, and in rank 0's with the predicted state's;
+    each with the frames gathered on rank 0 (``frames="rank0"``, the save a collective) and kept on each rank
+    (``"local"``, the spawn launcher's, the save no collective), a frame saved every second step and only at the
+    end. Then cells in both slabs, the last rank's failing first (step 2, rank 0's from step 3) and both from step
+    2: the grid's first failure is raised (the earlier step, else the first cell in C order), by its rank alone.
+    Every rank's outcome (and the step at which its physics raised), gathered."""
+    from functools import partial
+    from aipf.rollout._multigpu.distributed import SlabGroup
+    from aipf.rollout._multigpu.distributed_imex import rollout_imex_slab
+    model, h0, box, T, kw = hhe_case(dev)
+    grid = (9, 8, 6)
+    kw = dict(kw, m_stab="mean")
+    rank, P = dist.get_rank(), dist.get_world_size()
+    cls = factor_failing_slab()
+    out = {}
+    plane = grid[1] * grid[2]
+    last, first = (grid[0] - 1) * plane + 7, 1 * plane + 5
+    cases = [(f"{name}/{frames}/{save_every}", cell, predictor, (), frames, save_every)
+             for name, cell, predictor in (("last_rank_step", last, False), ("rank0_predictor", first, True))
+             for frames, save_every in (("rank0", 2), ("local", 2), ("local", 4))]
+    cases += [("both_last_first/local/4", last, False, ((first, 3),), "local", 4),
+              ("both_same_step/local/4", last, False, ((first, 2),), "local", 4)]
+    for name, cell, predictor, also, frames, save_every in cases:
+        noise = dict(kw["noise"], noise_eval="midpoint" if predictor else "ito")
+
+        def run(**extra):
+            cls.made.clear()
+            return rollout_imex_slab(model, h0, box, T, 5e-3, 4, generator=torch.Generator(device=dev).manual_seed(1),
+                                     physics=partial(cls, cell_fn="model", bad_cell=cell, bad_step=2,
+                                                     predictor=predictor, also=also), frames=frames,
+                                     **dict(kw, noise=noise, save_every=save_every), **extra)
+        mine = _outcome(run)
+        raised_at = cls.made[-1].raised_at if cls.made else None
+        everyone = [None] * P
+        dist.all_gather_object(everyone, (mine, raised_at))
+        alone = None
+        if rank == 0:
+            alone = (_outcome(lambda: run(group=SlabGroup(alone=True))), cls.made[-1].raised_at)
+        want_cell = first if name.startswith("both_same_step") else cell
+        out[name] = {"ranks": everyone, "alone": alone, "cell": want_cell, "predictor": predictor,
+                     "raised_at": save_every}
+    return out
+
+
+def noise_factor_failure_failures(res) -> list:
+    """What :func:`check_noise_factor_failures` must find: one rank raises the engine's message for the cell and
+    step 2 at the first saved frame from step 2 on, the others :class:`SlabRunError` naming it; one process raises
+    the same message."""
+    from aipf.rollout.speedup import noise_factor_message
+    bad = []
+    if "error" in res:
+        return [res["error"]]
+    for name, r in res.items():
+        want = noise_factor_message(r["cell"], 1, 0, 2, r["predictor"])
+        kinds = [o[0][0] for o in r["ranks"]]
+        holder = [i for i, k in enumerate(kinds) if k is not None and k.endswith("LinAlgError")]
+        if len(holder) != 1:
+            # each rank's message, so that an unexpected error names its cause
+            said = "; ".join(f"rank {i}: {o[0][1][:300]!r}" for i, o in enumerate(r["ranks"]))
+            bad.append(f"{name}: ranks raised {kinds} ({said})")
+            continue
+        (outcome, raised_at) = r["ranks"][holder[0]]
+        if outcome[1] != want or raised_at != r["raised_at"]:
+            bad.append(f"{name}: rank {holder[0]} raised {outcome[1]!r} at step {raised_at}, want {want!r} at "
+                       f"{r['raised_at']}")
+        for i, (o, _) in enumerate(r["ranks"]):
+            if i != holder[0] and (o[0] != "SlabRunError" or want[:200] not in o[1]):
+                bad.append(f"{name}: rank {i} raised {o[0]}: {o[1][:300]!r}, want SlabRunError naming the failure")
+        (a_outcome, a_raised) = r["alone"]
+        if not str(a_outcome[0]).endswith("LinAlgError") or a_outcome[1] != want or a_raised != r["raised_at"]:
+            bad.append(f"{name}: one process raised {a_outcome[:2]} at step {a_raised}, want {want!r} at "
+                       f"{r['raised_at']}")
+    return bad
+
+
 def load_hhe(dev):
     """The published H/He model on ``dev`` (a copy of its own)."""
     from aipf.rollout.spinodal import load_model
@@ -760,7 +899,8 @@ CHECKS = {"transforms": check_transforms, "noise": check_noise, "rollout_3d": ch
           "rollout_2d": check_rollout_2d, "rows": check_rows, "options": check_options,
           "failures": check_failures, "arguments": check_arguments}
 #: Run only when named.
-EXTRA = {"noise_cuda": check_noise_cuda, "speedup_slab": check_speedup_slab, "n_gpus": check_n_gpus}
+EXTRA = {"noise_cuda": check_noise_cuda, "speedup_slab": check_speedup_slab, "n_gpus": check_n_gpus,
+         "noise_factor_failures": check_noise_factor_failures}
 
 
 # -- judging the results -------------------------------------------------------------------------------------
@@ -903,6 +1043,9 @@ def speedup_slab_failures(res, device_type: str) -> list:
         want = {"model": "model", "kernel": "cell_kernels"}[cf]
         if r["stats"].get("cell_fn") != want:
             bad.append(f"{tag}: ran with cell_fn {r['stats'].get('cell_fn')!r}")
+        want_ops = "kernel" if device_type == "cuda" else "torch"
+        if r["stats"].get("matrix_ops") != want_ops:
+            bad.append(f"{tag}: ran with matrix_ops {r['stats'].get('matrix_ops')!r}, want {want_ops!r}")
         if name in PROJECTING and not r["stats"].get("projection_steps", 0) > 0:
             bad.append(f"{tag}: the projection never acted")
     return bad

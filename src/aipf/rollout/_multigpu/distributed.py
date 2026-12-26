@@ -60,6 +60,14 @@ class SlabRunError(RuntimeError):
     """Raised on every rank when another rank of the group failed (its own error is raised there)."""
 
 
+def known_everywhere(exc: BaseException) -> BaseException:
+    """``exc`` marked as an error every rank of the group already knows of, each rank raising its own (the
+    rank's error, or :class:`SlabRunError` naming it): :meth:`SlabGroup.guard` re-raises it without reporting
+    it to the other ranks, which are not waiting at a collective."""
+    exc._slab_known_everywhere = True
+    return exc
+
+
 #: How long a collective waits for the other ranks before torch.distributed gives up (seconds); a rank that
 #: fails is reported to the others at their next collective long before that.
 DEFAULT_TIMEOUT_S = 600.0
@@ -131,7 +139,8 @@ class SlabGroup:
         except SlabRunError:
             raise
         except Exception as exc:
-            self.fail(exc)
+            if not getattr(exc, "_slab_known_everywhere", False):
+                self.fail(exc)
             raise
 
     # -- collectives ------------------------------------------------------------------------------------

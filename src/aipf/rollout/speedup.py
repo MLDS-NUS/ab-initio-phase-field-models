@@ -26,6 +26,14 @@ dimensions (``depth``). What changes is only how a step is executed:
   replays, and so do the refreshes of ``"mean"`` (which rebuild the local Hessian where the ``k = 0`` mode
   moved, as ``rollout_imex`` does), ``"max"`` and the hook; failures flagged before such a refresh are raised
   first. Batched small-matrix factorisations over every cell run in batches of :data:`CELL_CHUNK`.
+* **The per-cell matrix products.** The fused path's flux ``M grad(mu)`` and noise field ``amp L w``
+  (``L L^T = M + 1e-12 I``) run by :mod:`aipf.rollout.cell_matrix`: on CUDA its generated kernels (one thread per
+  cell, the factor in registers, both from one read of ``M``, written into the buffer the transform takes), for
+  float32 and float64 up to :data:`~aipf.rollout.cell_matrix.MATRIX_KERNEL_MAX_N` species, chosen by
+  :func:`~aipf.rollout.cell_matrix.matrix_ops_rule` from the species, axes, dtype and device alone; elsewhere,
+  and always on ``rhs="model"``, the batched ``cholesky_ex`` and ``einsum`` products. The two agree at round-off;
+  a failed factor is reported as above, at the same cell. ``info["matrix_ops"]`` (``"kernel"`` or ``"torch"``)
+  and ``info["matrix_ops_why"]`` record the choice.
 * **The right-hand side.** ``rhs="model"`` calls the model's ``forward`` on the batch. ``rhs="fused"``
   evaluates ``div(M grad(mu_loc + W * rho))`` itself: ``mu_loc`` and ``M`` once per step from one per-cell
   function, ``W(k)`` frozen per row, the FFTs batched over directions and fields, ``M`` reused for the
@@ -176,6 +184,7 @@ from aipf.solve.trust_domain import in_domain
 from aipf.spectral import (CHANNEL_LAST, CHANNEL_SECOND, DC, FLUX_EINSUM, MATRIX_LAST,
                            exact_mode_indices, k_squared, model_ndim)
 
+from . import cell_matrix
 from . import imex as _imex
 from .noise import NOISE_EVAL_FRAC, check_noise_eval
 
@@ -242,6 +251,17 @@ _JACOBI_RES_TOL = 1e-12
 #: The device-side checks, in the order ``rollout_imex`` would meet them within a step.
 _CHECKS = ("dc_moved", "cells_nonfinite", "ratio_nonfinite", "ms_nonfinite", "eig_unconverged",
            "inv_singular", "chol", "chol_pred")
+
+
+def noise_factor_message(cell: int, code: int, row: int, step: int, predictor: bool) -> str:
+    """The message of a failed Cholesky factor of the noise, ``M + 1e-12 I`` at ``cell`` (C order of the row's whole
+    grid) not positive definite (``code``: the order of the leading minor that is not positive), in ``row`` at
+    ``step``; ``predictor``: the mobility of the predicted state of a ``noise_eval`` predictor. Worded as
+    ``torch.linalg.cholesky`` words it, with the place appended; the engine and a box split into slabs raise it
+    alike."""
+    return (f"linalg.cholesky: (Batch element {cell}): The factorization could not be completed because the input "
+            f"is not positive-definite (the leading minor of order {code} is not positive)."
+            + (" (the predictor's mobility)" if predictor else "") + f" [SpeedUpSPDE: row {row}, step {step}]")
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -873,6 +893,26 @@ def apply_mobility(M: torch.Tensor, g: torch.Tensor, ndim: int) -> torch.Tensor:
     return torch.einsum(FLUX_EINSUM[ndim], M, g)
 
 
+def noise_output(M: torch.Tensor, w: torch.Tensor, amp, matrix_ops: str) -> torch.Tensor:
+    """An empty output for :func:`aipf.rollout.cell_matrix.cell_noise` of ``M`` ``(B, n, n, *grid)``, ``w``
+    ``(B, n, ndim, *grid)`` and ``amp`` (a number, or a ``(B, 1, ..., 1)`` tensor): contiguous for the kernels; for
+    the torch products laid out in memory as their ``amp * einsum(L, w)`` always was (worked out on the meta
+    device, which allocates nothing), so that the transforms that read the noise field see the layout they always
+    saw (a transform may round differently for another layout)."""
+    if matrix_ops != "torch":
+        return torch.empty(w.shape, dtype=w.dtype, device=w.device)
+    B, n, ndim = int(M.shape[0]), int(M.shape[1]), M.dim() - 3
+    grid = tuple(int(s) for s in M.shape[3:])
+    meta = {"dtype": w.dtype, "device": "meta"}
+    w_meta = torch.empty_strided(tuple(w.shape), w.stride(), **meta)
+    if B == 1:
+        z = torch.einsum(cell_matrix._ZETA_EINSUM_ONE[ndim], torch.empty(*grid, n, n, **meta), w_meta)
+    else:
+        z = torch.einsum(cell_matrix._ZETA_EINSUM_ROWS[ndim], torch.empty(B, *grid, n, n, **meta), w_meta)
+    z = (torch.empty(tuple(amp.shape), **meta) if isinstance(amp, torch.Tensor) else amp) * z
+    return torch.empty_strided(tuple(z.shape), z.stride(), dtype=w.dtype, device=w.device)
+
+
 class FusedDrift:
     """The fused right-hand side's spectral part, ``F_hat = i k . FFT[M grad(mu_loc + W * rho)]``, apart from
     the per-cell evaluation (``cell_fn``) and from the semi-implicit update, so that the same object can run on
@@ -881,18 +921,45 @@ class FusedDrift:
     model's ``forward`` builds it; ``km`` per axis ``(B, 1, *half)``, the wavenumber times the axis's
     odd-order Nyquist mask; ``centre`` the model's ``kernel_centre`` (taken off the ``k = 0`` mode) or
     ``None``; ``dc_mask`` ``True`` at ``k = 0``. Operation for operation :class:`NonlocalKernel`'s ``forward``,
-    except that the transforms of the gradient directions (and of the flux directions) are one batched call."""
+    except that the transforms of the gradient directions (and of the flux directions) are one batched call.
+
+    The per-cell products ``M grad(mu)`` (and the noise ``amp L w`` of :meth:`flux_and_noise`) run by
+    :mod:`aipf.rollout.cell_matrix` with ``matrix_ops`` (``"kernel"``: the generated kernels; ``"torch"``: the
+    batched ``einsum`` and ``cholesky_ex`` products), which the caller takes from
+    :func:`~aipf.rollout.cell_matrix.matrix_ops_rule`."""
 
     def __init__(self, ops, W: torch.Tensor, km: List[torch.Tensor], centre: Optional[torch.Tensor],
-                 dc_mask: torch.Tensor):
+                 dc_mask: torch.Tensor, matrix_ops: str = "torch"):
+        if matrix_ops not in cell_matrix.MATRIX_OPS_MODES:
+            raise ValueError(f"matrix_ops must be one of {list(cell_matrix.MATRIX_OPS_MODES)}, got {matrix_ops!r}")
         self.ops, self.W, self.km, self.centre, self.dc_mask = ops, W, km, centre, dc_mask
+        self.matrix_ops = matrix_ops
         self.ndim = len(km)
         self.N = math.prod(ops.grid)
         self.ik = [1j * k for k in km]
 
-    def flux(self, h: torch.Tensor, mu: torch.Tensor, M: torch.Tensor) -> torch.Tensor:
+    def flux(self, h: torch.Tensor, mu: torch.Tensor, M: torch.Tensor,
+             out: Optional[torch.Tensor] = None) -> torch.Tensor:
         """``J = M grad(mu_loc + W * rho)`` ``(B, n, ndim, *grid)`` from the state ``h``, ``mu_loc``
-        ``(B, n, *grid)`` and ``M`` ``(B, n, n, *grid)``."""
+        ``(B, n, *grid)`` and ``M`` ``(B, n, n, *grid)``; written into ``out`` where it is given (any strides, such
+        as a slice of a wider buffer), which is returned."""
+        grad_mu = self._grad_mu(h, mu)
+        if out is None:
+            out = torch.empty(grad_mu.shape, dtype=grad_mu.dtype, device=grad_mu.device)
+        return cell_matrix.cell_flux(M, grad_mu, out, self.matrix_ops)
+
+    def flux_and_noise(self, h: torch.Tensor, mu: torch.Tensor, M: torch.Tensor, w: torch.Tensor, amp,
+                       out: torch.Tensor, fail: Optional["cell_matrix.CellFailures"]) -> torch.Tensor:
+        """The flux of :meth:`flux` into ``out[:, :, :ndim]`` and the noise field ``amp L w``, ``L L^T = M + 1e-12
+        I`` per cell, into ``out[:, :, ndim:]`` (``out`` ``(B, n, 2 ndim, *grid)``, the buffer one transform then
+        takes), from one read of ``M`` (:func:`~aipf.rollout.cell_matrix.cell_flux_noise`); ``w`` the raw draw
+        ``(B, n, ndim, *grid)``, ``amp`` a number or one per row, the factor's failures into ``fail``. Returns
+        ``out``."""
+        grad_mu = self._grad_mu(h, mu)
+        return cell_matrix.cell_flux_noise(M, grad_mu, w, amp, out, fail, self.matrix_ops)
+
+    def _grad_mu(self, h: torch.Tensor, mu: torch.Tensor) -> torch.Tensor:
+        """``grad(mu_loc + W * rho)`` ``(B, n, ndim, *grid)``."""
         ops, N, ndim = self.ops, self.N, self.ndim
         # each intermediate is freed once the next exists, so that a large grid holds at most two of them
         mu_hat = ops.rfft(mu) / N
@@ -909,9 +976,7 @@ class FusedDrift:
         del mu_hat
         gh = torch.stack([ik * muN for ik in self.ik], dim=2)                  # (B, n, ndim, *half)
         del muN
-        grad_mu = ops.irfft(gh)                                                # (B, n, ndim, *grid)
-        del gh
-        return torch.stack([apply_mobility(M, grad_mu[:, :, d], ndim) for d in range(ndim)], dim=2)
+        return ops.irfft(gh)                                                   # (B, n, ndim, *grid)
 
     def div(self, J_hat: torch.Tensor) -> torch.Tensor:
         """``i k . J_hat`` with ``J_hat`` ``(B, n, ndim, *half)``, as ``ops.div_hat`` sums it."""
@@ -1275,13 +1340,20 @@ class SpeedUpSPDE:
                     _LOG.warning("m_stab='bound', row %d: M(rho_bar) has its eigenvalues floored; M_s is "
                                  "built from the floored matrix at every refresh", b)
         self.dc_mask = _dc_mask(rho_hat0.shape[-ndim:], ndim, dev)
+        # the per-cell flux and noise products: the generated kernels where the rule takes them (fused path only;
+        # the model's right-hand side keeps the batched products, its noise bit for bit rollout_imex's)
+        if self.rhs == "fused":
+            self.matrix_ops, self.matrix_ops_why = cell_matrix.matrix_ops_rule(n, ndim, real, dev)
+        else:
+            self.matrix_ops, self.matrix_ops_why = "torch", (
+                "rhs='model': the noise factor keeps the batched cholesky_ex and einsum products of rollout_imex")
+        self._noise_fail = cell_matrix.CellFailures.empty(B, dev)
         if self.rhs == "fused":
             centre = getattr(model, "kernel_centre", None)
             self.drift = FusedDrift(self.ops, cat("W_fwd"),
                                     [torch.cat([r["km"][d] for r in rows]) for d in range(ndim)],
                                     None if centre is None else centre.to(device=dev, dtype=real),
-                                    self.dc_mask)
-        self.eye_n = torch.eye(n, device=dev, dtype=real)
+                                    self.dc_mask, self.matrix_ops)
         # device-side checks: the first step (1-based; 0 = never) at which each one failed, per row, and
         # what the message needs
         self.fail_step = {k: torch.zeros(B, dtype=torch.int64, device=dev) for k in _CHECKS}
@@ -1365,10 +1437,7 @@ class SpeedUpSPDE:
             raise torch.linalg.LinAlgError(
                 f"linalg.inv: (Batch element {int(v0)}): The diagonal element {int(v1)} is zero, the "
                 f"inversion could not be completed because the input matrix is singular." + where)
-        raise torch.linalg.LinAlgError(
-            f"linalg.cholesky: (Batch element {int(v0)}): The factorization could not be completed "
-            f"because the input is not positive-definite (the leading minor of order {int(v1)} is not "
-            f"positive)." + (" (the predictor's mobility)" if kind == "chol_pred" else "") + where)
+        raise torch.linalg.LinAlgError(noise_factor_message(int(v0), int(v1), b, s, kind == "chol_pred"))
 
     # ---------------------------------------------------------------------------------- the pieces ----
 
@@ -1480,21 +1549,17 @@ class SpeedUpSPDE:
         return ws[0] if self.B == 1 else torch.cat(ws)
 
     def _zeta(self, M, w, kind: str):
-        """``amp L w``, ``L L^T = M + 1e-12 I`` per cell; ``M`` ``(B, n, n, *grid)``."""
-        B, n, ndim = self.B, self.n, self.ndim
-        M_cells = M.permute(*MATRIX_LAST[ndim]).reshape(-1, n, n)
-        L_cells, info = _chunked(torch.linalg.cholesky_ex, M_cells + 1e-12 * self.eye_n)
-        bad = (info != 0).view(B, -1)
-        first = torch.argmax(bad.to(torch.int32), -1)
-        code = torch.gather(info.view(B, -1), 1, first.unsqueeze(1)).squeeze(1)
-        self._flag(kind, bad.any(-1), first, code)
-        if B == 1:
-            L_grid = L_cells.view(*self.grid, n, n)
-            z = torch.einsum({3: "xyzij,bjdxyz->bidxyz", 2: "xyij,bjdxy->bidxy"}[ndim], L_grid, w)
-        else:
-            L_grid = L_cells.view(B, *self.grid, n, n)
-            z = torch.einsum({3: "bxyzij,bjdxyz->bidxyz", 2: "bxyij,bjdxy->bidxy"}[ndim], L_grid, w)
-        return self.amp * z
+        """``amp L w``, ``L L^T = M + 1e-12 I`` per cell; ``M`` ``(B, n, n, *grid)``; a failed factor flagged as
+        ``kind``."""
+        out = noise_output(M, w, self.amp, self.matrix_ops)
+        cell_matrix.cell_noise(M, w, self.amp, out, self._noise_fail, self.matrix_ops)
+        self._flag_noise_factor(kind)
+        return out
+
+    def _flag_noise_factor(self, kind: str) -> None:
+        """Record what the last noise factor reported (:attr:`_noise_fail`) as check ``kind``."""
+        fail = self._noise_fail
+        self._flag(kind, fail.first >= 0, fail.first, fail.code)
 
     def _noise_div_hat(self, zeta):
         """``aipf.rollout.noise.noise_div_hat`` for every row, out of place."""
@@ -1629,6 +1694,8 @@ class SpeedUpSPDE:
         h = self.state
         rho = None
         M = None
+        # the noisy Ito step of the fused path transforms the flux and the noise field together
+        together = self.rhs == "fused" and self.noisy and self.frac is None
         if self.rhs == "fused":
             rho = ops.irfft(h * N)
             mu, M = self._cells(self.cell_fn, rho)
@@ -1636,7 +1703,8 @@ class SpeedUpSPDE:
                 M = self._mobility(rho)
             if refresh:
                 self._refresh_batched(M)
-            J = self.drift.flux(h, mu, M)
+            if not together:
+                F_hat = self.drift.div(ops.rfft(self.drift.flux(h, mu, M)) / N)
         else:
             if refresh or self.noisy:
                 rho = ops.irfft(h * N)
@@ -1649,15 +1717,15 @@ class SpeedUpSPDE:
         w = self._draw() if self.noisy else None
         if w is not None and self._fields.w_scale is not None:
             w = w * self._fields.w_scale            # the per-cell kBT of the noise, as rollout_imex scales its draw
-        if self.rhs == "fused":
-            if self.noisy and self.frac is None:
-                zeta = self._zeta(M, w, "chol")
-                fh = ops.rfft(torch.cat([J, zeta], dim=2)) / N
-                F_hat = self.drift.div(fh[:, :, :ndim])
-                n_hat = self._noise_div_from_hat([fh[:, :, ndim + d] for d in range(ndim)])
-            else:
-                fh = ops.rfft(J) / N
-                F_hat = self.drift.div(fh)
+        if together:
+            # the flux and the noise field written into one buffer (the generated kernels read M once for both)
+            JZ = torch.empty((self.B, self.n, 2 * ndim, *self.grid), dtype=self.real, device=self.device)
+            self.drift.flux_and_noise(h, mu, M, w, self.amp, JZ, self._noise_fail)
+            self._flag_noise_factor("chol")
+            fh = ops.rfft(JZ) / N
+            del JZ
+            F_hat = self.drift.div(fh[:, :, :ndim])
+            n_hat = self._noise_div_from_hat([fh[:, :, ndim + d] for d in range(ndim)])
         Fh = F_hat.permute(*to_last).unsqueeze(-1)
         if not self.noisy:
             rhs = rh + self.dt * Fh + self.MH @ rh
@@ -1861,7 +1929,8 @@ class SpeedUpSPDE:
                                        else "batched" if batched_refresh else None),
                          "dtype": "fp64" if self.fp64 else "fp32", "precision": self.precision,
                          "eig_method": self.eig_method, "graph_error": self._graph_error,
-                         "fields": self._field_names, **self._cell_fn_info, **chunk[1]}
+                         "fields": self._field_names, "matrix_ops": self.matrix_ops,
+                         "matrix_ops_why": self.matrix_ops_why, **self._cell_fn_info, **chunk[1]}
             traj = [self.state.to("cpu", copy=True)]
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
