@@ -449,26 +449,34 @@ def _factor_failing_class():
     class _FactorFailingSlab(SpeedUpSlabPhysics):
         made: list = []
 
-        def __init__(self, model, ops, *, bad_cell: int, bad_step: int, predictor: bool = False, also=(), **kw):
+        def __init__(self, model, ops, *, bad_cell: int, bad_step: int, predictor: bool = False, also=(),
+                     on_device: bool = False, **kw):
             super().__init__(model, ops, **kw)
             self.bad = [(int(bad_cell), int(bad_step))] + [(int(c), int(s)) for c, s in also]
-            self.predictor = bool(predictor)
+            self.predictor, self.on_device = bool(predictor), bool(on_device)
             self.raised_at = None
             type(self).made.append(self)
 
         def _spoil(self, M):
-            """``M`` with each bad cell's matrix negated, from its bad step on, where this slab holds the cell."""
+            """``M`` with each bad cell's matrix negated, from its bad step on, where this slab holds the cell; with
+            ``on_device`` the step is compared on the device (the step tensor the failure records read), so that a
+            captured step holds the comparison and a replay fails from the bad step on."""
             plane = math.prod(self.ops.real_shape[1:])
             for cell, step in self.bad:
                 local = cell - self.ops.x0 * plane
-                if self._step < step or not 0 <= local < self.ops.n_local:
+                if not 0 <= local < self.ops.n_local or (not self.on_device and self._step < step):
                     continue
                 idx, rem = [], local
                 for size in reversed(self.ops.real_shape):
                     idx.append(rem % size)
                     rem //= size
                 M = M.clone()
-                M[(slice(None), slice(None), slice(None)) + tuple(reversed(idx))] *= -1.0
+                at = (slice(None), slice(None), slice(None)) + tuple(reversed(idx))
+                if self.on_device:
+                    self._failure_records(M.device)
+                    M[at] *= torch.where(self._step_t >= step, -1.0, 1.0).to(M.dtype)
+                else:
+                    M[at] *= -1.0
             return M
 
         def mobility(self, rho, T):
@@ -502,7 +510,7 @@ def factor_failing_slab():
     return _FACTOR_FAILING[0]
 
 
-def check_noise_factor_failures(dev) -> dict:
+def check_noise_factor_failures(dev, graph: bool = False) -> dict:
     """A noise factor that fails at one cell (its mobility negated from step 2 on) on the ranks: the rank whose slab
     holds the cell raises the engine's ``LinAlgError`` (the cell in C order of the whole grid, the step) at the
     first saved frame from that step on, the other ranks :class:`SlabRunError`; one process (rank 0) raises the same
@@ -511,7 +519,9 @@ def check_noise_factor_failures(dev) -> dict:
     (``"local"``, the spawn launcher's, the save no collective), a frame saved every second step and only at the
     end. Then cells in both slabs, the last rank's failing first (step 2, rank 0's from step 3) and both from step
     2: the grid's first failure is raised (the earlier step, else the first cell in C order), by its rank alone.
-    Every rank's outcome (and the step at which its physics raised), gathered."""
+    Last, the cell failing from step 4 by a comparison on the device, so that with ``graph`` (each step captured in a
+    CUDA graph, the capture at step 2) a replayed step fails and must name its own step. Every rank's outcome (and the
+    step at which its physics raised), gathered."""
     from functools import partial
     from aipf.rollout._multigpu.distributed import SlabGroup
     from aipf.rollout._multigpu.distributed_imex import rollout_imex_slab
@@ -523,19 +533,22 @@ def check_noise_factor_failures(dev) -> dict:
     out = {}
     plane = grid[1] * grid[2]
     last, first = (grid[0] - 1) * plane + 7, 1 * plane + 5
-    cases = [(f"{name}/{frames}/{save_every}", cell, predictor, (), frames, save_every)
+    cases = [(f"{name}/{frames}/{save_every}", cell, 2, predictor, (), frames, save_every)
              for name, cell, predictor in (("last_rank_step", last, False), ("rank0_predictor", first, True))
              for frames, save_every in (("rank0", 2), ("local", 2), ("local", 4))]
-    cases += [("both_last_first/local/4", last, False, ((first, 3),), "local", 4),
-              ("both_same_step/local/4", last, False, ((first, 2),), "local", 4)]
-    for name, cell, predictor, also, frames, save_every in cases:
+    cases += [("both_last_first/local/4", last, 2, False, ((first, 3),), "local", 4),
+              ("both_same_step/local/4", last, 2, False, ((first, 2),), "local", 4),
+              ("on_device_step4/local/4", last, 4, False, (), "local", 4)]
+    for name, cell, bad_step, predictor, also, frames, save_every in cases:
         noise = dict(kw["noise"], noise_eval="midpoint" if predictor else "ito")
 
         def run(**extra):
             cls.made.clear()
             return rollout_imex_slab(model, h0, box, T, 5e-3, 4, generator=torch.Generator(device=dev).manual_seed(1),
-                                     physics=partial(cls, cell_fn="model", bad_cell=cell, bad_step=2,
-                                                     predictor=predictor, also=also), frames=frames,
+                                     physics=partial(cls, cell_fn="model", bad_cell=cell, bad_step=bad_step,
+                                                     predictor=predictor, also=also,
+                                                     on_device=name.startswith("on_device")), graph=graph,
+                                     frames=frames,
                                      **dict(kw, noise=noise, save_every=save_every), **extra)
         mine = _outcome(run)
         raised_at = cls.made[-1].raised_at if cls.made else None
@@ -546,20 +559,20 @@ def check_noise_factor_failures(dev) -> dict:
             alone = (_outcome(lambda: run(group=SlabGroup(alone=True))), cls.made[-1].raised_at)
         want_cell = first if name.startswith("both_same_step") else cell
         out[name] = {"ranks": everyone, "alone": alone, "cell": want_cell, "predictor": predictor,
-                     "raised_at": save_every}
+                     "step": bad_step, "raised_at": save_every}
     return out
 
 
 def noise_factor_failure_failures(res) -> list:
     """What :func:`check_noise_factor_failures` must find: one rank raises the engine's message for the cell and
-    step 2 at the first saved frame from step 2 on, the others :class:`SlabRunError` naming it; one process raises
-    the same message."""
+    its bad step at the first saved frame from that step on, the others :class:`SlabRunError` naming it; one
+    process raises the same message."""
     from aipf.rollout.speedup import noise_factor_message
     bad = []
     if "error" in res:
         return [res["error"]]
     for name, r in res.items():
-        want = noise_factor_message(r["cell"], 1, 0, 2, r["predictor"])
+        want = noise_factor_message(r["cell"], 1, 0, r["step"], r["predictor"])
         kinds = [o[0][0] for o in r["ranks"]]
         holder = [i for i, k in enumerate(kinds) if k is not None and k.endswith("LinAlgError")]
         if len(holder) != 1:
@@ -578,6 +591,71 @@ def noise_factor_failure_failures(res) -> list:
         if not str(a_outcome[0]).endswith("LinAlgError") or a_outcome[1] != want or a_raised != r["raised_at"]:
             bad.append(f"{name}: one process raised {a_outcome[:2]} at step {a_raised}, want {want!r} at "
                        f"{r['raised_at']}")
+    return bad
+
+
+def check_slab_graph(dev) -> dict:
+    """A split box's step captured in a CUDA graph (``graph`` of
+    :func:`aipf.rollout._multigpu.speedup_slab.rollout_speedup_slab`) over the ranks against the same run without
+    it: rank 0's frames bit for bit, and every rank's record of the graph and the projection. H/He near the trust
+    domain's edge (the projection acting) and with the floor (not acting), both fields with the predictor, a
+    refreshed ``"bound"`` stabiliser, and Fe/B (the model's own functions, no noise); 16^3 cells."""
+    from aipf.rollout._multigpu.speedup_slab import rollout_speedup_slab
+    grid = (16, 16, 16)
+    model, h0, box, T, kw = hhe_case(dev, grid=grid)
+    kbt, vext = case_fields(kw["kB"], T, grid)
+    feb, feb_h0, feb_box, feb_T, feb_kw = feb_case(dev, grid=grid)
+    cases = {"domain_ito": (model, h0, box, T, 5e-3, kw),
+             "floor_still": (model, h0, box, T, 5e-3, dict(kw, state_proj="floor", domain=None)),
+             "fields_midpoint": (model, h0, box, T, 5e-3, dict(kw, kbt_field=kbt, v_ext=vext,
+                                                               noise=dict(kw["noise"], noise_eval="midpoint"))),
+             "bound_refresh": (model, h0, box, T, 5e-3, dict(kw, m_stab="bound", bound_margin=1.5, refresh_every=3)),
+             "feb_det": (feb, feb_h0, feb_box, feb_T, 2e-3, feb_kw)}
+    keys = ("graph", "graph_error", "projection_steps", "projection_passes", "group_size", "split", "cell_fn")
+    out = {}
+    with shared_hessian():
+        for name, (m, h, b, Tc, dt, k) in cases.items():
+
+            def gen():
+                return None if k.get("noise") is None else torch.Generator(device=dev).manual_seed(11)
+
+            def run(graph, n, stats=None):
+                return rollout_speedup_slab(m, h, b, Tc, dt, n, generator=gen(), graph=graph, stats=stats, **k)
+            for _ in range(2):
+                run(False, 3)
+                run(True, 3)
+            st_on, st_off = {}, {}
+            on = run(True, 9, st_on)
+            off = run(False, 9, st_off)
+            ranks = [None] * dist.get_world_size()
+            dist.all_gather_object(ranks, ({x: st_on.get(x) for x in keys}, {x: st_off.get(x) for x in keys}))
+            out[name] = {"ranks": ranks}
+            if dist.get_rank() == 0:
+                out[name]["bitwise"] = bool(torch.equal(on, off))
+    return out
+
+
+def slab_graph_failures(res) -> list:
+    """What :func:`check_slab_graph` must find: on every rank the graph taken (and not where it was off), the same
+    projection record with it and without, the projection acting where it is built to; rank 0's frames bit for bit."""
+    if "error" in res:
+        return [res["error"]]
+    bad = []
+    for name, r in res.items():
+        for rank, (on, off) in enumerate(r["ranks"]):
+            if on["graph"] is not True or on["graph_error"] is not None:
+                bad.append(f"{name}: rank {rank} took no graph ({on['graph_error']})")
+            if off["graph"] is not False:
+                bad.append(f"{name}: rank {rank} took a graph with graph=False")
+            if (on["projection_steps"], on["projection_passes"]) != (off["projection_steps"], off["projection_passes"]):
+                bad.append(f"{name}: rank {rank} projection record {on['projection_steps'], on['projection_passes']} "
+                           f"with the graph, {off['projection_steps'], off['projection_passes']} without")
+            if on["group_size"] != 2 or on["split"] is not True:
+                bad.append(f"{name}: rank {rank} ran on a group of {on['group_size']} (split {on['split']})")
+        if name == "domain_ito" and not r["ranks"][0][0]["projection_steps"] > 0:
+            bad.append(f"{name}: the projection never acted")
+        if not r.get("bitwise"):
+            bad.append(f"{name}: rank 0's frames with the graph are not bit for bit those without")
     return bad
 
 
@@ -900,7 +978,8 @@ CHECKS = {"transforms": check_transforms, "noise": check_noise, "rollout_3d": ch
           "failures": check_failures, "arguments": check_arguments}
 #: Run only when named.
 EXTRA = {"noise_cuda": check_noise_cuda, "speedup_slab": check_speedup_slab, "n_gpus": check_n_gpus,
-         "noise_factor_failures": check_noise_factor_failures}
+         "noise_factor_failures": check_noise_factor_failures, "slab_graph": check_slab_graph,
+         "noise_factor_failures_graph": lambda dev: check_noise_factor_failures(dev, graph=True)}
 
 
 # -- judging the results -------------------------------------------------------------------------------------

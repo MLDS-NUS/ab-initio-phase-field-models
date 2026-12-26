@@ -361,6 +361,21 @@ def test_without_a_refresh_the_loop_keeps_nothing_only_a_refresh_reads(refresh_e
     assert alive == [{"W_k": refresh_every is not None, "M_s": refresh_every is not None}]
 
 
+@pytest.mark.parametrize("cell_fn", ["model", "auto"])
+def test_prepare_leaves_the_drift_built_so_that_a_step_reads_no_box_back(cell_fn, monkeypatch):
+    """After ``prepare`` the drift's spectral part is built on the run's box: the step's ``_drift_op`` with that
+    ``boxes`` tensor returns it without reading the box back from the device (a host wait in a captured step)."""
+    phys, model = _physics()
+    phys.cell_fn_req = cell_fn
+    model_, h0, box, T, kw = _hhe()
+    boxes = box.view(1, -1)
+    phys.prepare(h0, boxes, torch.tensor([T]))
+    built = phys._fused
+    assert built is not None
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda self: pytest.fail("the step read the box back"))
+    assert phys._drift_op(boxes, h0.dtype) is built
+
+
 def test_the_drift_wavenumbers_are_broadcast_views_of_the_same_values():
     """The slab drift's ``k`` times its axis's Nyquist mask holds one value per index of that axis, broadcast to
     the modes: the products the drift reads are those of the whole arrays, bit for bit."""
@@ -665,6 +680,354 @@ def test_cuda_auto_takes_the_kernel_and_falls_back_to_the_model_without_nvrtc(mo
     assert st["cell_fn"] == "model" and st["cell_fn_auto"] == "NVRTC unavailable: libnvrtc not found"
 
 
+# -- the step captured in a CUDA graph ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("grid", [(6, 8, 10), (7, 9)])
+def test_kept_exchange_buffers_give_the_transforms_bit_for_bit_and_are_reused(grid):
+    """``SlabOps.reuse_exchange`` (on while a step is captured): the decomposed transforms give what they give with
+    buffers made per transform, bit for bit; the kept buffer is the same memory from one transform to the next of
+    the same size or smaller, and is made anew only for a larger one; off, nothing is kept."""
+    from aipf.rollout._multigpu.distributed import SlabOps
+    from aipf.spectral import make_ops
+    ops = SlabOps(make_ops(grid, 2, nyquist_mask=True), SlabGroup(alone=True), split=True)
+    g = torch.Generator().manual_seed(3)
+    f2 = torch.randn((1, 2, *grid), generator=g)
+    f6 = torch.randn((1, 6, *grid), generator=g)
+    want = (ops.rfft_many([f2]), ops.rfft_many([f6, f2]), ops.irfft_many([ops.rfft(f2)]))
+    assert ops._exchange_buffers == {}
+    ops.reuse_exchange = True
+    got2 = ops.rfft_many([f2])
+    first = ops._exchange_buffers["send"]
+    assert set(ops._exchange_buffers) == {"send"}           # one process: the send buffer is the one received
+    again = ops.rfft_many([f2])
+    assert ops._exchange_buffers["send"] is first
+    got6 = ops.rfft_many([f6, f2])
+    grown = ops._exchange_buffers["send"]
+    assert grown is not first and grown.numel() == 4 * first.numel()
+    spec = ops.rfft(f2)
+    back = ops.irfft_many([spec])
+    assert ops._exchange_buffers["send"] is grown            # the inverse's smaller block reuses it
+    for a, b in zip(want[0] + want[1] + want[2], got2 + got6 + back):
+        assert torch.equal(a, b)
+    assert all(torch.equal(a, b) for a, b in zip(want[0], again))
+    ops.reuse_exchange = False
+    ops._exchange_buffers.clear()
+    ops.rfft_many([f2])
+    assert ops._exchange_buffers == {}
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, None])
+def test_graph_must_be_auto_true_or_false(bad):
+    model, h0, box, T, kw = _hhe()
+    with pytest.raises(ValueError, match="graph must be one of"):
+        rollout_speedup_slab(model, h0, box, T, 5e-3, 2, graph=bad, **_alone(**kw))
+
+
+def test_off_cuda_the_graph_is_not_taken_and_says_why():
+    """``"auto"`` asks for the graph only where the box is not chunked; on the CPU it is never taken, the frames those
+    without it."""
+    model, h0, box, T, kw = _hhe()
+
+    def run(**extra):
+        st = {}
+        out = rollout_speedup_slab(model, h0, box, T, 5e-3, 4, generator=torch.Generator().manual_seed(1), stats=st,
+                                   **_alone(**kw), **extra)
+        return out, st
+    off, st_off = run(graph=False)
+    chunked_off, _ = run(graph=False, cell_chunk=72)
+    for extra in ({}, {"graph": True}, {"graph": True, "cell_chunk": 72}):
+        out, st = run(**extra)
+        assert st["graph"] is False and "CUDA device" in st["graph_error"], (extra, st)
+        assert torch.equal(out, chunked_off if "cell_chunk" in extra else off)
+    out, st = run(cell_chunk=72)
+    assert st["graph"] is False and st["graph_error"] is None
+    assert torch.equal(out, chunked_off)
+    assert st_off["graph"] is False and st_off["graph_error"] is None
+
+
+@pytest.mark.parametrize("P", [1, 2])
+def test_auto_takes_the_graph_only_where_its_estimated_peak_with_the_graph_fits(P, monkeypatch):
+    """``graph_auto``: the rank's cells (whole ``x`` planes, the larger slab) times the ``"slab"`` estimate plus
+    ``GRAPH_BYTES_PER_CELL_SPECIES`` per cell and species, against the share of the GPU's total memory (patched
+    here, never read as free memory); refused just above the boundary, with the reason; off CUDA no refusal."""
+    from types import SimpleNamespace
+    import aipf.rollout._multigpu.speedup_slab as ss
+    from aipf.rollout.speedup import AUTO_CHUNK_MEMORY_SHARE, cell_activations, run_bytes_per_cell
+    grid = (9, 8, 6)
+    model, h0, box, T, kw = _hhe(grid)
+    n = h0.shape[1]
+    cells = -(-grid[0] // P) * grid[1] * grid[2]
+    need = cells * (run_bytes_per_cell("slab", n, cell_activations(model)) + ss.GRAPH_BYTES_PER_CELL_SPECIES * n)
+    group = SimpleNamespace(size=P)
+    assert ss.graph_auto(model, h0, group=group) == (True, None)          # a CPU state: no refusal
+    share = AUTO_CHUNK_MEMORY_SHARE
+    for total, take in ((need / share * 1.001, True), (need / share * 0.999, False)):
+        monkeypatch.setattr(ss, "device_total_memory", lambda devices, t=total: int(t))
+        got, why = ss.graph_auto(model, h0, group=group, device="cuda:0")
+        assert got is take, (total, need)
+        assert (why is None) if take else ("graph='auto'" in why and "graph=True" in why)
+        assert ss.graph_auto(model, h0, group=group, grid=grid, device="cuda:0")[0] is take
+    # the smallest of the rank's GPU and every GPU it sees, so that the ranks of one machine decide alike
+    seen = []
+    monkeypatch.setattr(ss, "device_total_memory", lambda devices: seen.append(list(devices)) or 10 ** 15)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    assert ss.graph_auto(model, h0, group=group, device="cuda:1") == (True, None)
+    assert seen == [[torch.device("cuda", 1), torch.device("cuda", 0), torch.device("cuda", 1)]]
+
+
+def test_a_graph_auto_refuses_for_its_memory_is_recorded_and_changes_no_frame(monkeypatch):
+    import aipf.rollout._multigpu.speedup_slab as ss
+    model, h0, box, T, kw = _hhe()
+    monkeypatch.setattr(ss, "graph_auto", lambda *a, **k: (False, "graph='auto': too large here"))
+    runs = {}
+    for graph in ("auto", False):
+        st = {}
+        runs[graph] = (rollout_speedup_slab(model, h0, box, T, 5e-3, 3, generator=torch.Generator().manual_seed(1),
+                                            graph=graph, stats=st, **_alone(**kw)), st)
+    assert runs["auto"][1]["graph"] is False and runs["auto"][1]["graph_error"] == "graph='auto': too large here"
+    assert runs[False][1]["graph_error"] is None
+    assert torch.equal(runs["auto"][0], runs[False][0])
+
+
+def _graph_case(name):
+    """``(model, h0, box, T, dt, kw)`` of a case the graph is checked on, 16^3 cells on CUDA."""
+    from aipf.rollout.spinodal import trust_domain
+    from aipf.system import load
+    grid = (16, 16, 16)
+    if name == "feb":
+        model, h0, box, T, kw = _feb(grid=grid)
+        dt = 2e-3
+    else:
+        model, h0, box, T, kw = _hhe(grid=grid)
+        dt = 5e-3
+    if name == "floor_acting":
+        kw = dict(kw, state_clamp=0.37)                    # cells below the floor in every step
+    elif name == "domain":
+        kw = dict(kw, state_proj="domain", domain=trust_domain(load("hhe")))
+    elif name == "fields_midpoint":
+        kw = _with_fields(dict(kw, noise=dict(kw["noise"], noise_eval="midpoint")), T, "both", grid)
+    elif name == "deterministic":
+        kw = dict(kw, noise=None)
+    elif name == "bound_refresh":
+        kw = dict(kw, m_stab="bound", bound_margin=1.5, refresh_every=2)
+    elif name == "max_refresh":
+        kw = dict(kw, refresh_every=3)
+    return model.cuda(), h0.cuda(), box, T, dt, kw
+
+
+#: Cases whose state projection acts in some step (``projection_steps > 0``).
+_GRAPH_PROJECTING = {"floor_acting", "domain"}
+
+
+def _graph_against_eager(model, h0, box, T, dt, kw, n_steps=9, **extra):
+    """The frames with the graph and without, after a warm-up of both, and the stats of each."""
+    def gen():
+        return None if kw.get("noise") is None else torch.Generator("cuda").manual_seed(11)
+
+    def run(graph, n, stats=None):
+        return rollout_speedup_slab(model, h0, box, T, dt, n, generator=gen(), graph=graph, stats=stats,
+                                    **_alone(**kw), **extra)
+    for _ in range(2):
+        run(False, 3), run(True, 3)
+    st_on, st_off = {}, {}
+    on = run(True, n_steps, st_on)
+    off = run(False, n_steps, st_off)
+    return on, off, st_on, st_off
+
+
+@cuda
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("name", ["floor_still", "floor_acting", "domain", "fields_midpoint", "deterministic", "feb",
+                                  "bound_refresh", "max_refresh"])
+def test_cuda_the_graph_replays_the_steps_bit_for_bit(name, split):
+    """One process, the whole-grid transforms and the decomposed ones (``split``): the step captured up to the state
+    projection and replayed gives the frames of the step run as it is, bit for bit, with the projection acting and
+    not, both fields with the predictor, without noise, the model's own functions (Fe/B) and a stabiliser refreshed
+    into the operators the graph reads."""
+    model, h0, box, T, dt, kw = _graph_case(name)
+    on, off, st_on, st_off = _graph_against_eager(model, h0, box, T, dt, kw, split=split)
+    assert st_on["graph"] is True and st_on["graph_error"] is None, st_on
+    assert st_off["graph"] is False and st_off["graph_error"] is None
+    assert st_on["projection_steps"] == st_off["projection_steps"]
+    assert st_on["projection_passes"] == st_off["projection_passes"]
+    if name in _GRAPH_PROJECTING:
+        assert st_on["projection_steps"] > 0
+    assert torch.equal(on, off)
+
+
+@cuda
+@pytest.mark.parametrize("ops", ["torch_mode", "torch_matrix"])
+def test_cuda_the_graph_replays_the_torch_products_bit_for_bit(ops, monkeypatch):
+    """With the per-mode kernels off (the loop's own update in the graph) or the matrix kernels off (the batched
+    ``cholesky_ex`` with its failures on the device): bit for bit the steps without the graph."""
+    from aipf.rollout import cell_matrix, mode_update
+    if ops == "torch_mode":
+        monkeypatch.setattr(mode_update, "_FORCE_MODE_OPS", "torch")
+    else:
+        monkeypatch.setattr(cell_matrix, "_FORCE_MATRIX_OPS", "torch")
+    for name in ("fields_midpoint", "floor_still"):
+        model, h0, box, T, dt, kw = _graph_case(name)
+        on, off, st_on, _ = _graph_against_eager(model, h0, box, T, dt, kw, cell_fn="kernel")
+        assert st_on["graph"] is True, st_on
+        assert st_on["mode_ops" if ops == "torch_mode" else "matrix_ops"] == "torch"
+        assert torch.equal(on, off)
+
+
+@cuda
+def test_cuda_a_chunked_box_takes_the_graph_only_when_asked():
+    model, h0, box, T, dt, kw = _graph_case("domain")
+    on, off, st_on, st_off = _graph_against_eager(model, h0, box, T, dt, kw, cell_chunk=512)
+    assert st_on["graph"] is True and torch.equal(on, off)
+    st = {}
+    rollout_speedup_slab(model, h0, box, T, dt, 3, generator=torch.Generator("cuda").manual_seed(1), cell_chunk=512,
+                         stats=st, **_alone(**kw))
+    assert st["graph"] is False and st["graph_error"] is None
+    info = {}
+    kw = dict(kw)
+    se = kw.pop("save_every")
+    rollout_speedup(model, h0, box, T, dt, 3, save_every=se, generator=torch.Generator("cuda").manual_seed(1),
+                    cell_chunk=512, info=info, **kw)
+    assert info["launch"] == "this process" and info["graph"] is False
+
+
+def _host_reading_physics():
+    class _HostReading(SpeedUpSlabPhysics):
+        def mobility(self, rho, T):
+            M = super().mobility(rho, T)
+            self.seen = float(M.abs().max())                 # waits on the host in the step
+            return M
+    return _HostReading
+
+
+def _capture_failing_physics():
+    class _CaptureFailing(SpeedUpSlabPhysics):
+        def mobility(self, rho, T):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("this mobility refuses a capture")
+            return super().mobility(rho, T)
+    return _CaptureFailing
+
+
+@cuda
+def test_cuda_a_failed_capture_steps_without_the_graph_bit_for_bit():
+    """A physics that raises only while its step is captured: the loop records why, steps without the graph from
+    the capture's step on, and gives the frames and leaves the generator where the run without the graph does."""
+    from functools import partial
+    from aipf.rollout._multigpu.distributed_imex import rollout_imex_slab
+    model, h0, box, T, dt, kw = _graph_case("fields_midpoint")
+
+    def run(graph, stats=None):
+        gen = torch.Generator("cuda").manual_seed(3)
+        out = rollout_imex_slab(model, h0, box, T, dt, 6, generator=gen,
+                                physics=partial(_capture_failing_physics(), cell_fn="kernel"), graph=graph,
+                                stats=stats, **_alone(**kw))
+        return out, gen.get_state()
+    run(False), run(True)
+    st = {}
+    on, gen_on = run(True, st)
+    assert st["graph"] is False and st["graph_error"].startswith("the capture failed: RuntimeError: this mobility"), st
+    off, gen_off = run(False)
+    assert torch.equal(on, off) and torch.equal(gen_on, gen_off)
+
+
+@cuda
+def test_cuda_the_warm_up_reissues_warnings_other_than_host_waits():
+    import warnings
+    from aipf.rollout._multigpu.distributed_imex import _host_waits
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        with _host_waits() as waits:
+            torch.ones(1, device="cuda").item()
+            warnings.warn("a model's own warning", RuntimeWarning)
+    assert waits and all("synchroniz" in w for w in waits)
+    assert [str(w.message) for w in seen] == ["a model's own warning"]
+
+
+@cuda
+def test_cuda_a_step_that_waits_on_the_host_steps_without_the_graph():
+    from functools import partial
+    from aipf.rollout._multigpu.distributed_imex import rollout_imex_slab
+    model, h0, box, T, dt, kw = _graph_case("fields_midpoint")
+
+    def run(graph, stats=None):
+        return rollout_imex_slab(model, h0, box, T, dt, 6, generator=torch.Generator("cuda").manual_seed(3),
+                                 physics=partial(_host_reading_physics(), cell_fn="kernel"), graph=graph, stats=stats,
+                                 **_alone(**kw))
+    run(False), run(True)
+    st = {}
+    on = run(True, st)
+    assert st["graph"] is False and "waits on the host" in st["graph_error"], st
+    assert torch.equal(on, run(False))
+    assert torch.cuda.get_sync_debug_mode() == 0
+
+
+@cuda
+@pytest.mark.parametrize("predictor", [False, True])
+def test_cuda_a_failed_noise_factor_is_raised_with_the_graph(predictor):
+    """A noise factor that fails from step 2 on (the step the graph is captured at, so the capture holds the failing
+    mobility): the engine's message, naming the cell and step 2, at step 2's saved frame, as without the graph."""
+    from functools import partial
+    from aipf.rollout._multigpu.distributed_imex import rollout_imex_slab
+    from aipf.rollout.speedup import noise_factor_message
+    model, h0, box, T, kw = dist_checks.hhe_case(torch.device("cuda"))
+    grid = (9, 8, 6)
+    cell = 5 * grid[1] * grid[2] + 7
+    cls = dist_checks.factor_failing_slab()
+    kw = dict(kw, m_stab="mean", save_every=2, noise=dict(kw["noise"], noise_eval="midpoint" if predictor else "ito"))
+    want = noise_factor_message(cell, 1, 0, 2, predictor)
+    for graph in (False, True):
+        cls.made.clear()
+        st = {}
+        with pytest.raises(torch.linalg.LinAlgError) as err:
+            rollout_imex_slab(model, h0, box, T, 5e-3, 6, generator=torch.Generator("cuda").manual_seed(1),
+                              physics=partial(cls, cell_fn="model", bad_cell=cell, bad_step=2, predictor=predictor),
+                              graph=graph, stats=st, **_alone(**kw))
+        assert str(err.value) == want and cls.made[-1].raised_at == 2
+        assert st["graph"] is graph
+
+
+@cuda
+def test_cuda_a_replayed_step_names_its_own_step_in_a_failed_noise_factor():
+    """The mobility negated from step 4 by a comparison on the device (so that the graph captured at step 2 holds
+    it): the replay of step 4 fails, and the message names step 4, with the graph as without it."""
+    from functools import partial
+    from aipf.rollout._multigpu.distributed_imex import rollout_imex_slab
+    from aipf.rollout.speedup import noise_factor_message
+    model, h0, box, T, kw = dist_checks.hhe_case(torch.device("cuda"))
+    grid = (9, 8, 6)
+    cell = 5 * grid[1] * grid[2] + 7
+    cls = dist_checks.factor_failing_slab()
+    kw = dict(kw, m_stab="mean", save_every=4)
+    for graph in (False, True):
+        cls.made.clear()
+        st = {}
+        with pytest.raises(torch.linalg.LinAlgError) as err:
+            rollout_imex_slab(model, h0, box, T, 5e-3, 4, generator=torch.Generator("cuda").manual_seed(1),
+                              physics=partial(cls, cell_fn="model", bad_cell=cell, bad_step=4, on_device=True),
+                              graph=graph, stats=st, **_alone(**kw))
+        assert str(err.value) == noise_factor_message(cell, 1, 0, 4, False) and cls.made[-1].raised_at == 4
+        assert st["graph"] is graph
+
+
+def test_a_failed_noise_factor_before_a_refresh_is_raised_there():
+    """A noise factor failing at step 2 with the stabiliser refreshed every step and frames every fourth: the loop
+    raises the failure before the refresh of step 3 (whose state need not be finite), the engine's message."""
+    from functools import partial
+    from aipf.rollout._multigpu.distributed_imex import rollout_imex_slab
+    from aipf.rollout.speedup import noise_factor_message
+    model, h0, box, T, kw = dist_checks.hhe_case(torch.device("cpu"))
+    grid = (9, 8, 6)
+    cell = 5 * grid[1] * grid[2] + 7
+    cls = dist_checks.factor_failing_slab()
+    kw = dict(kw, m_stab="mean", refresh_every=1, save_every=4)
+    cls.made.clear()
+    with pytest.raises(torch.linalg.LinAlgError) as err:
+        rollout_imex_slab(model, h0, box, T, 5e-3, 6, generator=torch.Generator().manual_seed(1),
+                          physics=partial(cls, cell_fn="model", bad_cell=cell, bad_step=2), **_alone(**kw))
+    assert str(err.value) == noise_factor_message(cell, 1, 0, 2, False) and cls.made[-1].raised_at == 3
+
+
 # -- over two processes ------------------------------------------------------------------------------------
 
 def test_two_cpu_processes_match_one_and_the_reference_slab_physics(tmp_path):
@@ -692,4 +1055,17 @@ def test_two_gpus_match_one_and_the_engine(tmp_path):
 def test_two_gpus_raise_a_failed_noise_factor_on_the_rank_that_holds_the_cell(tmp_path):
     res = dist_checks.spawn(2, str(tmp_path), backend="nccl",
                             names={"noise_factor_failures"})["noise_factor_failures"]
+    assert dist_checks.noise_factor_failure_failures(res) == []
+
+
+@two_gpus
+def test_two_gpus_the_graph_replays_the_steps_bit_for_bit(tmp_path):
+    res = dist_checks.spawn(2, str(tmp_path), backend="nccl", names={"slab_graph"})["slab_graph"]
+    assert dist_checks.slab_graph_failures(res) == []
+
+
+@two_gpus
+def test_two_gpus_raise_a_failed_noise_factor_with_the_graph(tmp_path):
+    res = dist_checks.spawn(2, str(tmp_path), backend="nccl",
+                            names={"noise_factor_failures_graph"})["noise_factor_failures_graph"]
     assert dist_checks.noise_factor_failure_failures(res) == []

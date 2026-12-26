@@ -84,7 +84,10 @@ dimensions (``depth``). What changes is only how a step is executed:
   ``torchrun`` launch it uses that launch's processes (``n_gpus`` must be their number) and rank 0 returns
   the frames, the others ``None``. The model is sent to the workers with :func:`torch.save`, so it must
   pickle (a class importable by module path). A split box refuses ``rhs="model"``, ``graph=True`` and the
-  batched bound refresh.
+  batched bound refresh. With ``graph="auto"`` an unchunked split box captures each GPU's step up to the state
+  projection in a CUDA graph at its second step (the first runs as it is) and replays it for that step and the
+  later ones (the projection decides on the host and runs outside the graph); the frames are bit for bit those
+  without the graph. ``info["graph"]`` says whether it did and ``info["graph_error"]`` why not.
 * **Chunks.** ``cell_chunk="auto"`` (the default) leaves a box whole where it fits in the GPU's memory and otherwise
   evaluates its per-cell functions in chunks of whole ``x`` planes, which lets larger grids run (on one GPU through the
   slab loop in this process). The choice is :func:`auto_cell_chunk`'s: an estimate of the unchunked run's peak memory

@@ -177,16 +177,22 @@ class SlabNoise:
             seed, off = _generator_offset(generator)
             self._replica = CudaNormalReplica(self.shape, seed, off, self.device)
 
-    def draw(self) -> torch.Tensor:
-        """The next draw's slab, ``(1, n, d, *real_shape)``."""
+    def draw(self, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """The next draw's slab, ``(1, n, d, *real_shape)``; written into ``out`` (contiguous, that shape, the dtype
+        and device) where it is given, which is returned."""
         ops = self.ops
         if self.mode == "full":
+            if out is not None and not ops.split:
+                return torch.randn(self.shape, generator=self.generator, out=out)
             w = torch.randn(self.shape, generator=self.generator, device=self.device, dtype=self.dtype)
             if not ops.split:
                 return w
+            if out is not None:
+                return out.copy_(w[:, :, :, ops.x0:ops.x1])
             return w[:, :, :, ops.x0:ops.x1].contiguous()
         launches = self._replica.advance()
-        out = torch.empty(self.local_shape, device=self.device, dtype=self.dtype)
+        if out is None:
+            out = torch.empty(self.local_shape, device=self.device, dtype=self.dtype)
         N = math.prod(ops.grid)
         plane = N // ops.grid[0]
         fields = self.shape[1] * self.shape[2]

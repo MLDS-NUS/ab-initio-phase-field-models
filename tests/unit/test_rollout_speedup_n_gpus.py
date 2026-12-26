@@ -542,6 +542,28 @@ def test_two_gpus_split_one_box(name, cell_fn, fields):
 
 @two_gpus
 @pytest.mark.parametrize("name", ["hhe", "feb"])
+def test_two_gpus_a_split_box_replays_its_step_in_a_graph_bit_for_bit(name):
+    """``graph="auto"`` (the default) captures an unchunked split box's step up to the state projection on each
+    worker: the frames and the generator's end state are those of ``graph=False``, bit for bit (both fields,
+    noise)."""
+    model, h0, box, T, dt, se, kw = _case(name, "cuda:0", grid=(16, 16, 16))
+    kw = dict(kw, noise=_noise(kw, T), **_fields(kw, T, (16, 16, 16)))
+    runs = {}
+    for graph in ("auto", False):
+        g = _gen(kw, dev="cuda:0")
+        e = SpeedUpSPDE(model, n_gpus=2, graph=graph, **kw)
+        out = e.run(h0, box.unsqueeze(0), [T], [dt], 10, save_every=se, generators=[g])[:, 0]
+        runs[graph] = (out, e.info, g.get_state())
+    on, off = runs["auto"], runs[False]
+    assert on[1]["launch"] == "spawn" and on[1]["split"] == "box" and on[1]["cell_chunk"] is None
+    assert on[1]["graph"] is True and on[1]["graph_error"] is None, on[1]
+    assert off[1]["graph"] is False and off[1]["graph_error"] is None
+    assert torch.equal(on[0], off[0])
+    assert torch.equal(on[2], off[2])
+
+
+@two_gpus
+@pytest.mark.parametrize("name", ["hhe", "feb"])
 @pytest.mark.parametrize("fields", [False, True])
 def test_two_gpus_split_rows_match_their_blocks(name, fields):
     # a worker is a fresh process, and on CUDA the engine's last bits can depend on what ran before it in a

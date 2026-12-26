@@ -311,6 +311,10 @@ class SlabOps:
         self.dc_rank = 0
         self.owns_dc = (self.y0 == 0)
         self.n_local = math.prod(self.real_shape)
+        #: Whether the transforms keep their exchange buffers and reuse them (:meth:`_exchange_buffer`) rather than
+        #: allocating them per transform.
+        self.reuse_exchange = False
+        self._exchange_buffers: dict = {}
         self._load_buffers()
 
     # -- buffers ------------------------------------------------------------------------------------------
@@ -441,6 +445,21 @@ class SlabOps:
             return [self.full.irfft(f) for f in spectra]
         return self._inverse(list(spectra))
 
+    def _exchange_buffer(self, kind: str, numel: int, dtype: torch.dtype, device) -> torch.Tensor:
+        """A 1-D buffer of ``numel`` elements for a transform's all-to-all (``kind`` ``"send"`` or ``"recv"``): a new
+        tensor, or with :attr:`reuse_exchange` the first ``numel`` elements of one buffer kept per kind (made anew
+        where it is smaller). Kept buffers serve a step captured in a CUDA graph: the caching allocator frees a
+        tensor a collective used on its own stream only once the capture ends, so buffers made per transform would
+        all stay in the graph's memory at once. Reuse follows the stream order: a collective starts after the work
+        queued before it on the current stream, and the current stream waits for the collective."""
+        if not self.reuse_exchange:
+            return torch.empty(numel, dtype=dtype, device=device)
+        held = self._exchange_buffers.get(kind)
+        if held is None or held.numel() < numel or held.dtype != dtype or held.device != torch.device(device):
+            self._exchange_buffers.pop(kind, None)
+            held = self._exchange_buffers[kind] = torch.empty(numel, dtype=dtype, device=device)
+        return held[:numel]
+
     def _exchange(self, send: torch.Tensor, recv: torch.Tensor, send_counts, recv_counts) -> torch.Tensor:
         if self.group.size == 1:
             return send
@@ -461,7 +480,7 @@ class SlabOps:
         cplx = torch.complex128 if fields[0].dtype == torch.float64 else torch.complex64
         T = math.prod(tail)
         send_counts = [nx * C * T * n for n in self.y_sizes]
-        send = torch.empty(sum(send_counts), dtype=cplx, device=dev)
+        send = self._exchange_buffer("send", sum(send_counts), cplx, dev)
         offs = _starts(send_counts)
         c0 = 0
         for f, c in zip(fields, counts):
@@ -481,7 +500,7 @@ class SlabOps:
             c0 += c
         ny = self.ny
         recv_counts = [n * C * T * ny for n in self.x_sizes]
-        recv = torch.empty(sum(recv_counts), dtype=cplx, device=dev) if self.group.size > 1 else None
+        recv = self._exchange_buffer("recv", sum(recv_counts), cplx, dev) if self.group.size > 1 else None
         recv = self._exchange(send, recv, send_counts, recv_counts)
         del send
         out = torch.fft.fft(recv.view(Gx, C * T * ny), dim=0)       # memory (C, [Gzr,] ny, Gx)
@@ -508,7 +527,7 @@ class SlabOps:
         dev = spectra[0].device
         cplx = spectra[0].dtype
         send_counts = [ny * T * C * n for n in self.x_sizes]
-        send = torch.empty(sum(send_counts), dtype=cplx, device=dev)
+        send = self._exchange_buffer("send", sum(send_counts), cplx, dev)
         offs = _starts(send_counts)
         c0 = 0
         for f, c in zip(spectra, counts):
@@ -524,7 +543,7 @@ class SlabOps:
             c0 += c
         nx = self.nx
         recv_counts = [n * T * C * nx for n in self.y_sizes]
-        recv = torch.empty(sum(recv_counts), dtype=cplx, device=dev) if self.group.size > 1 else None
+        recv = self._exchange_buffer("recv", sum(recv_counts), cplx, dev) if self.group.size > 1 else None
         recv = self._exchange(send, recv, send_counts, recv_counts)
         del send
         N = math.prod(self.grid)

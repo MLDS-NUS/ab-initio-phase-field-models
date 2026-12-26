@@ -37,7 +37,8 @@ import hashlib
 import logging
 import math
 import time
-from contextlib import nullcontext
+import warnings
+from contextlib import contextmanager, nullcontext
 from typing import List, Optional
 
 import torch
@@ -69,11 +70,15 @@ FRAMES = ("rank0", "local")
 
 # -- the projection ----------------------------------------------------------------------------------------
 
-def hermitianize_slab(rho_hat: torch.Tensor, ops: SlabOps) -> torch.Tensor:
-    """:func:`aipf.solve.hermitianize` on this rank's modes."""
+def hermitianize_slab(rho_hat: torch.Tensor, ops: SlabOps, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """:func:`aipf.solve.hermitianize` on this rank's modes; written into ``out`` where it is given (the same
+    values), which is returned."""
     N = math.prod(ops.grid)
     dc = ops.dc_local(rho_hat)
-    out = ops.rfft(ops.irfft(rho_hat * N)) / N
+    if out is None:
+        out = ops.rfft(ops.irfft(rho_hat * N)) / N
+    else:
+        torch.div(ops.rfft(ops.irfft(rho_hat * N)), N, out=out)
     return ops.set_dc(out, None if dc is None else dc.real)
 
 
@@ -446,7 +451,7 @@ def rollout_imex_slab(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float
                       split: Optional[bool] = None, physics: Optional[SlabPhysics] = None,
                       cell_chunk: Optional[int] = None, noise_draw: str = "auto",
                       frames: str = "rank0", stats: Optional[dict] = None,
-                      grid=None, device=None):
+                      grid=None, device=None, graph: bool = False):
     """:func:`aipf.rollout.imex.rollout_imex` on the processes of ``group`` (default: torch.distributed's
     group, or this process alone). Every rank calls it with the same arguments.
 
@@ -488,7 +493,20 @@ def rollout_imex_slab(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float
     ``"local"`` returns each rank's modes of them. ``stats``, a dict, receives the number of steps in which the
     projection acted (``projection_steps``), its passes (``projection_passes``), the noise draw used, the slab sizes and
     ``loop_seconds``, the wall time of this rank's stepping loop (synchronised with its GPU before and after;
-    setup excluded, saved frames included)."""
+    setup excluded, saved frames included).
+
+    ``graph``: capture the step from the state to the Hermitian projection in a CUDA graph and replay it, where the
+    run is on CUDA and the physics says its step waits on nothing on the host (a ``capturable`` attribute that is
+    true); the state projection, which decides on the host after each pass whether every rank's cells are
+    admissible, the noise draw, a refresh of the stabiliser and the saved frames run outside it. The first step runs
+    without the graph (a warm-up, with torch's CUDA sync debug mode recording any wait on the host), the second is
+    captured and replayed, the later ones replayed; a refreshed operator is copied into the one the graph reads. The
+    captured step's collectives skip the failure check (:class:`~.distributed.SlabGroup` with ``checked=False``),
+    which waits on the host, so a failure in the warm-up or in the capture on one rank leaves the others waiting
+    until the process group's timeout. Where a rank's warm-up waited on the host or its capture failed, every rank
+    steps without the graph (``stats["graph_error"]`` says why). The same kernels run either way, so the frames are
+    bit for bit those without the graph. ``stats["graph"]`` records whether the steps were replayed; ``loop_seconds``
+    then includes the capture."""
     if physics is None:
         raise TypeError("rollout_imex_slab needs physics=: a SlabPhysics, or a factory (model, ops, cell_chunk=...) "
                         "that builds one on each rank")
@@ -501,7 +519,7 @@ def rollout_imex_slab(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float
             noise=noise, save_every=save_every, generator=generator, v_ext=v_ext, kbt_field=kbt_field,
             fields=fields, depth=depth, bound_margin=bound_margin, refresh_every=refresh_every,
             stabiliser_log=stabiliser_log, split=split, physics=physics, noise_draw=noise_draw,
-            frames=frames, grid=grid))
+            frames=frames, grid=grid, graph=bool(graph)))
         silent = noise is None or float(noise["kBT_noise"]) * float(noise["noise_scale"]) == 0.0
         if not silent and generator is None:
             raise ValueError(
@@ -589,9 +607,123 @@ def rollout_imex_slab(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float
                             m_stab, state_proj, state_clamp, domain, mass_restore, noise, generator, w_scale,
                             hook, ndim=ndim, depth=depth, real=real, cplx=cplx, bound_margin=bound_margin,
                             refresh_every=refresh_every, stabiliser_log=stabiliser_log,
-                            noise_draw=noise_draw, frames=frames, stats=stats)
+                            noise_draw=noise_draw, frames=frames, stats=stats, graph=bool(graph))
             finally:
                 physics.kbt_rows = physics.v_rows = physics.floor = None
+
+
+@contextmanager
+def _captured(ops: SlabOps, group: SlabGroup):
+    """Inside the block, ``ops``' collectives (and so its physics') through ``group``, and its transforms' exchange
+    buffers kept and reused (:meth:`~.distributed.SlabOps._exchange_buffer`: a captured step holds two buffers, not
+    two per transform)."""
+    held = ops.group
+    ops.group, ops.reuse_exchange = group, True
+    try:
+        yield
+    finally:
+        ops.group, ops.reuse_exchange = held, False
+
+
+@contextmanager
+def _host_waits():
+    """The waits on the host inside the block, as torch's CUDA sync debug mode ``"warn"`` reports them (their
+    messages, in the list yielded, filled on exit); the mode is put back after. Every other warning raised in the
+    block is issued again after it, as it would have been without the block."""
+    from ..speedup import _set_sync_debug_mode
+    mode = torch.cuda.get_sync_debug_mode()
+    found: List[str] = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _set_sync_debug_mode("warn")
+        try:
+            yield found
+        finally:
+            _set_sync_debug_mode(mode)
+    for w in caught:
+        if "synchroniz" in str(w.message):
+            found.append(str(w.message))
+        else:
+            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno, source=w.source)
+
+
+class _GraphSteps:
+    """The loop's steps with a CUDA graph (:func:`rollout_imex_slab` ``graph``). The state is one tensor ``h``, which
+    each step reads and overwrites in place, and the draw one buffer, filled before each step outside the graph. The
+    first step runs as it is (a warm-up on the capture stream, with its collectives unchecked and its exchange
+    buffers kept as the captured ones are, recording any wait on the host); the second is captured and replayed, the
+    later ones replayed. Whether to
+    capture, and whether every rank captured, is decided over the ranks (checked collectives, outside the step);
+    where any rank cannot, :attr:`failed` says why and that step runs without the graph (as every later one)."""
+
+    def __init__(self, ops: SlabOps, h: torch.Tensor, stream: Optional[SlabNoise], advance, begin_step):
+        self.ops, self.h, self.stream, self.advance, self.begin_step = ops, h, stream, advance, begin_step
+        group = ops.group
+        # the captured step's collectives: the failure check before each one waits on the host
+        self.quiet = (group if group.size == 1 or not group.checked
+                      else SlabGroup(group.pg, group.device, checked=False))
+        self.device = h.device
+        self.side = torch.cuda.Stream(self.device)
+        self.w = (None if stream is None
+                  else torch.empty(stream.local_shape, dtype=stream.dtype, device=self.device))
+        self.graph: Optional[torch.cuda.CUDAGraph] = None
+        self.waits: Optional[List[str]] = None
+        self.failed: Optional[str] = None
+
+    def _draw(self) -> Optional[torch.Tensor]:
+        return self.w
+
+    def step(self, step: int) -> torch.Tensor:
+        """Step ``step``: the modes after the Hermitian projection, in ``h`` (a new tensor where :attr:`failed` is
+        set)."""
+        if self.stream is not None:
+            self.stream.draw(out=self.w)
+        h, cur = self.h, torch.cuda.current_stream(self.device)
+        if self.graph is not None:
+            self.graph.replay()
+            return h
+        if self.waits is None:
+            self.side.wait_stream(cur)
+            with torch.cuda.stream(self.side), _captured(self.ops, self.quiet), _host_waits() as waits:
+                self.advance([h], self._draw, out=h)
+            cur.wait_stream(self.side)
+            self.waits = waits
+            return h
+        why = None
+        if not self.ops.group.all_true(not self.waits):
+            why = ("the step waits on the host (" + "; ".join(sorted(set(self.waits))[:3]) + ")" if self.waits
+                   else "the step waits on the host on another rank")
+        else:
+            g = torch.cuda.CUDAGraph()
+            # the graph's memory comes from a pool of its own, which cannot take blocks the default pool keeps
+            # cached (the set-up's, the warm-up's): those go back to the device first
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
+            self.side.wait_stream(cur)
+            try:
+                with _captured(self.ops, self.quiet), torch.cuda.graph(g, stream=self.side,
+                                                                       capture_error_mode="thread_local"):
+                    self.advance([h], self._draw, out=h)
+            except Exception as exc:                      # every rank learns of it below and steps without
+                why = f"the capture failed: {type(exc).__name__}: {exc}"
+            cur.wait_stream(self.side)
+            if self.ops.group.all_true(why is None):
+                self.graph = g
+                g.replay()
+                return h
+            why = why or "the capture failed on another rank"
+        self.failed = why
+        self.ops._exchange_buffers.clear()                # kept for the graph only
+        if self.begin_step is not None:
+            self.begin_step(step)                         # the capture counted this step's noise factors
+        return self.advance([h], self._draw)
+
+    def keep(self, rho_hat: torch.Tensor) -> torch.Tensor:
+        """The state after the step's state projection, in ``h`` (copied there where the projection made a new
+        tensor, which it does only where a pass acted)."""
+        if rho_hat is not self.h:
+            self.h.copy_(rho_hat)
+        return self.h
 
 
 def _shared_hessian(model, rho_bar, kBT, ops: SlabOps) -> torch.Tensor:
@@ -607,7 +739,7 @@ def _run(physics: SlabPhysics, ops: SlabOps, rho_hat, boxes, T_t, kBT, rho_bar, 
          real: torch.dtype = torch.float32, cplx: torch.dtype = torch.complex64,
          bound_margin: Optional[float] = None, refresh_every: Optional[int] = None,
          stabiliser_log: Optional[list] = None, noise_draw: str = "auto", frames: str = "rank0",
-         stats: Optional[dict] = None):
+         stats: Optional[dict] = None, graph: bool = False):
     model = physics.model
     device = rho_hat.device
     Hb = _shared_hessian(model, rho_bar, kBT, ops)
@@ -670,6 +802,85 @@ def _run(physics: SlabPhysics, ops: SlabOps, rho_hat, boxes, T_t, kBT, rho_bar, 
         return whole.cpu() if ops.group.rank == 0 else None
 
     to_last, to_second = CHANNEL_LAST[ndim], CHANNEL_SECOND[ndim]
+
+    def advance(state: list, draw, out=None):
+        """One step from the modes in ``state`` (a one-entry list it empties, so that the caller keeps no reference)
+        to the Hermitian projection's, written into ``out`` where given: the mobility, the drift, the noise
+        (``draw()`` the step's raw draw) and the update. With a graph, what is captured."""
+        rho_hat = state.pop()
+        rho_now = ops.irfft(rho_hat * N)
+        M = physics.mobility(rho_now, T_t)
+        if update is not None:
+            # the state, its mobility and the draw handed over in a list the physics empties: the loop keeps no
+            # reference to them, so each is freed once the physics is done with it
+            held = [rho_now, M, None if noise is None else draw()]
+            del M, rho_now
+            rho_hat = update(rho_hat, held, boxes, T_t, amp, dt, MH, A_inv, filt=filt, w_scale=w_scale,
+                             predictor=None if frac is None else (frac * dt, MH_pred, A_pred_inv, amp_floor))
+            del held
+        else:
+            if together:
+                w = draw()
+                if w_scale is not None:
+                    w = w * w_scale
+                F_hat, z_hat = physics.drift_and_noise(rho_hat, rho_now, M, boxes, T_t, w, amp)
+                del M, rho_now, w
+                n_hat = noise_div(z_hat)
+                del z_hat
+            else:
+                F_hat = physics.drift(rho_hat, rho_now, M, boxes, T_t)
+            rh = rho_hat.permute(*to_last).unsqueeze(-1)
+            Fh = F_hat.permute(*to_last).unsqueeze(-1)
+            if noise is None:
+                del M, rho_now
+                rhs = rh + dt * Fh + MH @ rh
+            elif together:
+                nh = n_hat.permute(*to_last).unsqueeze(-1)
+                rhs = rh + dt * Fh + MH @ rh + dt * nh
+                del n_hat, nh
+            else:
+                w = draw()
+                if w_scale is not None:
+                    w = w * w_scale
+                if frac is None:
+                    zeta = physics.noise_field(M, w, amp)
+                    del M, rho_now
+                else:
+                    zeta0 = physics.noise_field(M, w, amp)
+                    del M, rho_now
+                    n0_hat = noise_hat(zeta0)
+                    del zeta0
+                    star = (A_pred_inv @ (rh + (frac * dt) * Fh + MH_pred @ rh)) \
+                        .squeeze(-1).permute(*to_second)
+                    rho_amp = ops.irfft((star + (frac * dt) * n0_hat) * N)
+                    del star, n0_hat
+                    M_amp = amp_mobility(rho_amp.clamp(min=amp_floor), T_t)
+                    del rho_amp
+                    zeta = physics.noise_field(M_amp, w, amp)
+                    del M_amp
+                del w
+                n_hat = noise_hat(zeta)
+                del zeta
+                nh = n_hat.permute(*to_last).unsqueeze(-1)
+                rhs = rh + dt * Fh + MH @ rh + dt * nh
+                del n_hat, nh
+            del F_hat, Fh, rh
+            rho_hat = (A_inv @ rhs).squeeze(-1).permute(*to_second)
+            del rhs
+        return hermitianize_slab(rho_hat, ops, out=out)
+
+    # the graph (graph=True): the state kept in one tensor, which the captured step reads and overwrites, and the
+    # draw in one buffer filled before each step
+    if graph and device.type != "cuda":
+        graph_error = "a CUDA graph needs a CUDA device"
+    elif graph and not getattr(physics, "capturable", False):
+        graph_error = f"{type(physics).__name__} does not say its step can be captured (capturable)"
+    else:
+        graph_error = None
+    steps = (_GraphSteps(ops, rho_hat, stream, advance, begin_step) if graph and graph_error is None and n_steps > 1
+             else None)
+    if stats is not None:
+        stats.update({"graph": steps is not None, "graph_error": graph_error})
     traj: List[Optional[torch.Tensor]] = [save(rho_hat)]
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -687,69 +898,29 @@ def _run(physics: SlabPhysics, ops: SlabOps, rho_hat, boxes, T_t, kBT, rho_bar, 
                     H_k = W_k + _shared_hessian(model, rho_bar, kBT, ops)
                 M_s = _frozen_mobility(physics, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
                                        bound_margin, stabiliser_log, step - 1)
-                A_inv, MH, A_pred_inv, MH_pred = operators(M_s, H_k, k2, dt, n, device, real, cplx,
-                                                           frac)
-            rho_now = ops.irfft(rho_hat * N)
-            M = physics.mobility(rho_now, T_t)
-            if update is not None:
-                # the state, its mobility and the draw handed over in a list the physics empties: the loop keeps no
-                # reference to them, so each is freed once the physics is done with it
-                held = [rho_now, M, None if noise is None else stream.draw()]
-                del M, rho_now
-                rho_hat = update(rho_hat, held, boxes, T_t, amp, dt, MH, A_inv, filt=filt, w_scale=w_scale,
-                                 predictor=None if frac is None else (frac * dt, MH_pred, A_pred_inv, amp_floor))
-                del held
+                fresh = operators(M_s, H_k, k2, dt, n, device, real, cplx, frac)
+                if steps is not None and steps.graph is not None:
+                    # the captured step reads the operators where they are: the new values go there
+                    for held_op, new_op in zip((A_inv, MH, A_pred_inv, MH_pred), fresh):
+                        if held_op is not None:
+                            held_op.copy_(new_op)
+                else:
+                    A_inv, MH, A_pred_inv, MH_pred = fresh
+                del fresh
+            if steps is not None:
+                rho_hat = steps.step(step)
+                if steps.failed is not None:
+                    # a rank's step waited on the host, or its capture failed: every rank steps without the graph
+                    if stats is not None:
+                        stats.update({"graph": False, "graph_error": steps.failed})
+                    steps = None
             else:
-                if together:
-                    w = stream.draw()
-                    if w_scale is not None:
-                        w = w * w_scale
-                    F_hat, z_hat = physics.drift_and_noise(rho_hat, rho_now, M, boxes, T_t, w, amp)
-                    del M, rho_now, w
-                    n_hat = noise_div(z_hat)
-                    del z_hat
-                else:
-                    F_hat = physics.drift(rho_hat, rho_now, M, boxes, T_t)
-                rh = rho_hat.permute(*to_last).unsqueeze(-1)
-                Fh = F_hat.permute(*to_last).unsqueeze(-1)
-                if noise is None:
-                    del M, rho_now
-                    rhs = rh + dt * Fh + MH @ rh
-                elif together:
-                    nh = n_hat.permute(*to_last).unsqueeze(-1)
-                    rhs = rh + dt * Fh + MH @ rh + dt * nh
-                    del n_hat, nh
-                else:
-                    w = stream.draw()
-                    if w_scale is not None:
-                        w = w * w_scale
-                    if frac is None:
-                        zeta = physics.noise_field(M, w, amp)
-                        del M, rho_now
-                    else:
-                        zeta0 = physics.noise_field(M, w, amp)
-                        del M, rho_now
-                        n0_hat = noise_hat(zeta0)
-                        del zeta0
-                        star = (A_pred_inv @ (rh + (frac * dt) * Fh + MH_pred @ rh)) \
-                            .squeeze(-1).permute(*to_second)
-                        rho_amp = ops.irfft((star + (frac * dt) * n0_hat) * N)
-                        del star, n0_hat
-                        M_amp = amp_mobility(rho_amp.clamp(min=amp_floor), T_t)
-                        del rho_amp
-                        zeta = physics.noise_field(M_amp, w, amp)
-                        del M_amp
-                    del w
-                    n_hat = noise_hat(zeta)
-                    del zeta
-                    nh = n_hat.permute(*to_last).unsqueeze(-1)
-                    rhs = rh + dt * Fh + MH @ rh + dt * nh
-                    del n_hat, nh
-                del F_hat, Fh, rh
-                rho_hat = (A_inv @ rhs).squeeze(-1).permute(*to_second)
-                del rhs
-            rho_hat = hermitianize_slab(rho_hat, ops)
+                state = [rho_hat]
+                del rho_hat
+                rho_hat = advance(state, None if stream is None else stream.draw)
             rho_hat = _project(rho_hat, ops, state_proj, state_clamp, domain, mass_restore, stats)
+            if steps is not None:
+                rho_hat = steps.keep(rho_hat)
             if step % save_every == 0 or step == n_steps:
                 if raise_failures is not None:
                     raise_failures()

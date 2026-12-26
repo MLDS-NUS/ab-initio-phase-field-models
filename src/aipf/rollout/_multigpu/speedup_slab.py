@@ -77,11 +77,13 @@ from .distributed import SlabOps, SlabRunError, known_everywhere
 from .distributed_imex import rollout_imex_slab
 from .distributed_physics import SlabPhysics
 from ..imex import _operators
-from ..speedup import (_KERNEL_MATMUL, FUSED_CHECK_RTOL, PRECISION_CHECK_RTOL, PRECISION_MODES, FusedDrift,
-                       _external_cell_fn, auto_cell_kernel, cell_fn_rule, fused_form_refusal, kernel_refusal,
-                       model_cell_fn, noise_factor_message, noise_output, real_if_real)
+from ..speedup import (_KERNEL_MATMUL, AUTO_CHUNK_MEMORY_SHARE, FUSED_CHECK_RTOL, PRECISION_CHECK_RTOL,
+                       PRECISION_MODES, FusedDrift, _external_cell_fn, auto_cell_kernel, cell_activations,
+                       cell_fn_rule, device_total_memory, fused_form_refusal, kernel_refusal, model_cell_fn,
+                       noise_factor_message, noise_output, real_if_real, run_bytes_per_cell)
 
-__all__ = ["SpeedUpSlabPhysics", "rollout_speedup_slab", "SLAB_CELL_FN_MODES"]
+__all__ = ["SpeedUpSlabPhysics", "rollout_speedup_slab", "SLAB_CELL_FN_MODES", "SLAB_GRAPH_MODES",
+           "GRAPH_BYTES_PER_CELL_SPECIES", "graph_auto"]
 
 #: What ``cell_fn`` may name (besides a callable).
 SLAB_CELL_FN_MODES = ("auto", "kernel", "model")
@@ -99,6 +101,9 @@ class SpeedUpSlabPhysics(SlabPhysics):
     ``ops``' slab."""
 
     reads_pointwise_fields = True
+    #: The step from the state to the Hermitian projection waits on nothing on the host (the noise factor's failures
+    #: and the step stay on the device), so the loop may capture it in a CUDA graph (``rollout_imex_slab(graph=)``).
+    capturable = True
 
     def __init__(self, model, ops: SlabOps, *, cell_chunk: Optional[int] = None, cell_fn="auto",
                  precision: str = "fp32"):
@@ -121,9 +126,11 @@ class SpeedUpSlabPhysics(SlabPhysics):
         #: prepare
         self.matrix_ops, self.matrix_ops_why = "torch", None
         self.mode_ops, self.mode_ops_why = "torch", None
-        # the noise factors' failures, kept on the device: the step and the factor of the step (begin_step), what
-        # the last factor reported, and per factor (_FACTORS) the first failure as (step, global cell, code)
+        # the noise factors' failures, kept on the device: the step (also on the device, which a captured step reads)
+        # and the factor of the step (begin_step), what the last factor reported, and per factor (_FACTORS) the first
+        # failure as (step, global cell, code)
         self._step, self._factor = 0, 0
+        self._step_t: Optional[torch.Tensor] = None
         self._fail: Optional[cell_matrix.CellFailures] = None
         self._failed: Optional[dict] = None
 
@@ -182,9 +189,16 @@ class SpeedUpSlabPhysics(SlabPhysics):
         return held[2]
 
     def _drift_op(self, boxes: torch.Tensor, cplx: torch.dtype) -> FusedDrift:
-        """The fused drift's spectral part on this rank's modes, built again only when the box changes."""
-        key = (tuple(boxes.reshape(-1).tolist()), cplx, self.matrix_ops, self.mode_ops)
-        if self._fused is not None and self._fused_key == key:
+        """The fused drift's spectral part on this rank's modes, built again only when the box changes. The loop
+        hands the same ``boxes`` tensor at every step, which is recognised without reading it back from the device
+        (no host synchronisation in a step)."""
+        held = self._fused_key
+        if (self._fused is not None and held[0] is boxes
+                and held[2:] == (cplx, self.matrix_ops, self.mode_ops)):
+            return self._fused
+        key = (boxes, tuple(boxes.reshape(-1).tolist()), cplx, self.matrix_ops, self.mode_ops)
+        if self._fused is not None and held[1:] == key[1:]:
+            self._fused_key = key
             return self._fused
         model, ops, ndim = self.model, self.ops, self.ndim
         ks = ops.k_axes(boxes)
@@ -251,6 +265,7 @@ class SpeedUpSlabPhysics(SlabPhysics):
                              "potential; use cell_fn='auto', 'kernel' or 'model'")
         if self.precision != "fp32":
             self._prepare_reduced(rho, T, model_fn)
+            self._drift_op(boxes, rho_hat.dtype)
             return
         why = None
         if callable(req):
@@ -298,6 +313,9 @@ class SpeedUpSlabPhysics(SlabPhysics):
         self.info = {"cell_fn": kind, **cell_fn_rule(model),
                      **({"cell_fn_auto": why} if why is not None and kind != "cell_kernels" else {}),
                      **self._matrix_info()}
+        # the drift's spectral part built on the run's box (kept from the check where it ran), so that no step reads
+        # the box back from the device; built last, so that it is not held while the checks evaluate every cell
+        self._drift_op(boxes, rho_hat.dtype)
 
     def _prepare_matrix_ops(self, rho: torch.Tensor) -> None:
         """The per-cell products' implementation by :func:`~aipf.rollout.cell_matrix.matrix_ops_rule` and the
@@ -324,23 +342,28 @@ class SpeedUpSlabPhysics(SlabPhysics):
         if self._fail is None:
             self._fail = cell_matrix.CellFailures.empty(1, device)
             self._failed = {k: torch.zeros(3, dtype=torch.int64, device=device) for k in _FACTORS}
+            self._step_t = torch.full((), self._step, dtype=torch.int64, device=device)
         return self._fail
 
     def _record_factor(self) -> None:
         """Keep what the last noise factor reported as the step's next factor (:data:`_FACTORS`), where that factor
-        has not failed before: the step, the failing cell in C order of the whole grid (this slab's cells follow
-        the planes before it) and the code; no host synchronisation."""
+        has not failed before: the step (read on the device, so that a captured step records the step it is
+        replayed at), the failing cell in C order of the whole grid (this slab's cells follow the planes before it)
+        and the code; no host synchronisation."""
         kind = _FACTORS[min(self._factor, len(_FACTORS) - 1)]
         self._factor += 1
         fail, rec = self._fail, self._failed[kind]
         offset = self.ops.x0 * math.prod(self.ops.real_shape[1:])
         new = (fail.first >= 0) & (rec[0] == 0)
-        got = torch.cat([torch.full_like(fail.first, self._step), fail.first + offset, fail.code.to(torch.int64)])
+        got = torch.cat([self._step_t.expand_as(fail.first), fail.first + offset, fail.code.to(torch.int64)])
         rec.copy_(torch.where(new, got, rec))
 
     def begin_step(self, step: int) -> None:
-        """The loop's call at the start of step ``step`` (1-based), before its first noise factor."""
+        """The loop's call at the start of step ``step`` (1-based), before its first noise factor (outside a captured
+        step: it sets the step the step's failure records read on the device)."""
         self._step, self._factor = int(step), 0
+        if self._step_t is not None:
+            self._step_t.fill_(self._step)
 
     def raise_failures(self) -> None:
         """Raise the engine's ``LinAlgError`` for the whole grid's first failed noise factor (the earliest step, the
@@ -571,17 +594,92 @@ def _check_physics_options(cell_fn, precision) -> None:
                          f"'kernel', got {cell_fn!r}")
 
 
+#: What ``graph`` of :func:`rollout_speedup_slab` may be.
+SLAB_GRAPH_MODES = ("auto", True, False)
+
+#: Bytes per cell and species (at a float32 state; twice that at float64) that a step captured in a CUDA graph adds
+#: to a rank's peak: the graph keeps the step's memory in a pool of its own, which the state projection (run outside
+#: the graph) and the saved frames cannot use, and the draw and the transforms' exchange buffers stay allocated
+#: between steps. Set with a margin from the H/He model (two species) on a 480^3 grid split over two GPUs, where the
+#: graph raised a rank's peak reserved memory from 58.0 GB to 69.5 GB, 104 bytes per cell and species (at 624^3 it
+#: reached 143.5 GB of the GPU's 150.1 GB, which this allowance declines).
+GRAPH_BYTES_PER_CELL_SPECIES = 125
+
+
+def graph_auto(model, rho_hat0: torch.Tensor, *, group=None, grid=None, device=None):
+    """``(take, why)``: whether ``graph="auto"`` captures an unchunked box's step, ``why`` the reason where it does not.
+    It does where a rank's estimated peak with the graph, :data:`~aipf.rollout.speedup.RUN_BYTES_PER_CELL`'s
+    ``"slab"`` estimate (as ``cell_chunk="auto"`` makes it) plus :data:`GRAPH_BYTES_PER_CELL_SPECIES` per cell and
+    species, times the rank's cells, is at most :data:`~aipf.rollout.speedup.AUTO_CHUNK_MEMORY_SHARE` of the GPU's
+    total memory, so that a box ``cell_chunk="auto"`` leaves whole near that share still fits; like that rule it reads
+    the GPU's total memory, never what is free: the smallest of this rank's GPU and the GPUs it sees, so that the
+    ranks of one machine decide alike (ranks that decide differently are refused by the loop's argument check, on
+    every rank, before its first collective). Off CUDA ``take`` is true (the loop then says why it takes no graph)."""
+    device = torch.device(device) if device is not None else rho_hat0.device
+    seen = ([torch.device("cuda", i) for i in range(torch.cuda.device_count())]
+            if device.type == "cuda" and torch.cuda.is_available() else [])
+    total = device_total_memory([device, *seen])
+    if total is None:
+        return True, None
+    ndim = rho_hat0.dim() - 2
+    if grid is not None:
+        grid = tuple(int(g) for g in grid)
+    elif ndim == 3:
+        Gx, Gy, Gzr = (int(g) for g in rho_hat0.shape[-3:])
+        grid = (Gx, Gy, 2 * (Gzr - 1))
+    else:
+        Gx, Gyr = (int(g) for g in rho_hat0.shape[-2:])
+        grid = (Gx, 2 * (Gyr - 1))
+    if group is not None:
+        P = group.size
+    else:
+        import torch.distributed as dist
+        P = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+    cells = -(-grid[0] // P) * math.prod(grid[1:])
+    n = int(rho_hat0.shape[1])
+    itemsize = 8 if rho_hat0.dtype in (torch.complex128, torch.float64) else 4
+    per_cell = run_bytes_per_cell("slab", n, cell_activations(model), itemsize) \
+        + GRAPH_BYTES_PER_CELL_SPECIES * n * itemsize / 4
+    est = cells * per_cell
+    limit = AUTO_CHUNK_MEMORY_SHARE * total
+    if est <= limit:
+        return True, None
+    return False, (f"graph='auto': a rank's estimated peak with the graph, {est / 1e9:.1f} GB, is above "
+                   f"{AUTO_CHUNK_MEMORY_SHARE} of the GPU's {total / 1e9:.1f} GB (the graph keeps the step's memory "
+                   f"apart from the state projection's); graph=True captures it anyway")
+
+
 def rollout_speedup_slab(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float, dt: float, n_steps: int,
-                         *, cell_fn="auto", precision: str = "fp32", **kw):
+                         *, cell_fn="auto", precision: str = "fp32", graph="auto", **kw):
     """:func:`~.distributed_imex.rollout_imex_slab` (same arguments, same return) stepping with
-    :class:`SpeedUpSlabPhysics`, ``cell_fn`` and ``precision``. Every rank calls it with the same arguments."""
+    :class:`SpeedUpSlabPhysics`, ``cell_fn`` and ``precision``. Every rank calls it with the same arguments.
+
+    ``graph``: each step up to the state projection captured in a CUDA graph and replayed (``rollout_imex_slab``'s
+    ``graph``, the same frames bit for bit), with ``"auto"`` on CUDA where the box is not chunked (``cell_chunk``
+    ``None``) and its estimated peak with the graph leaves room (:func:`graph_auto`): the graph holds the step's
+    memory in a pool of its own, besides what the projection takes, and a chunked box is one that runs near the
+    GPU's memory; ``True`` also where it is chunked or the estimate is above the share; ``False`` never. Where
+    ``"auto"`` takes no graph for its memory, ``stats["graph_error"]`` says so."""
     if kw.pop("physics", None) is not None:
         raise ValueError("rollout_speedup_slab builds its own physics")
+    if not (graph is True or graph is False or (isinstance(graph, str) and graph == "auto")):
+        raise ValueError(f"graph must be one of {list(SLAB_GRAPH_MODES)}, got {graph!r}")
+    memory_why = None
+    if graph == "auto" and kw.get("cell_chunk") is None:
+        take, memory_why = graph_auto(model, rho_hat0, group=kw.get("group"), grid=kw.get("grid"),
+                                      device=kw.get("device"))
+        kw["graph"] = take
+    else:
+        kw["graph"] = graph is True
     _check_physics_options(cell_fn, precision)
     why = fused_form_refusal(model)
     if why is not None:
         raise NotImplementedError(
             f"a box split over GPUs runs SpeedUpSPDE's fused right-hand side, which is not "
             f"{type(model).__name__}'s drift ({why}); run it on one GPU, or split a batch of boxes")
-    return rollout_imex_slab(model, rho_hat0, box, T, dt, n_steps,
-                             physics=partial(SpeedUpSlabPhysics, cell_fn=cell_fn, precision=precision), **kw)
+    out = rollout_imex_slab(model, rho_hat0, box, T, dt, n_steps,
+                            physics=partial(SpeedUpSlabPhysics, cell_fn=cell_fn, precision=precision), **kw)
+    stats = kw.get("stats")
+    if memory_why is not None and stats is not None:
+        stats["graph_error"] = memory_why
+    return out

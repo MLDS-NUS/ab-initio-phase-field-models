@@ -103,8 +103,9 @@ def slab_options(knobs: dict, model=None):
             "rhs='model' calls the model's forward on the whole grid; a box split over GPUs (or cell_chunk) runs "
             "the fused right-hand side: use rhs='auto' or 'fused'")
     if knobs["graph"] is True:
-        raise NotImplementedError("graph=True: the steps of a box split over GPUs are not captured in a CUDA "
-                                  "graph; use graph='auto' or False")
+        raise NotImplementedError("graph=True: a box split over GPUs (or chunked) captures its steps up to the state "
+                                  "projection where it can (graph='auto': on CUDA, an unchunked box); use graph='auto' "
+                                  "or False")
     if knobs["bound_eig"] == "batched" or knobs["eig_method"] != "auto":
         raise NotImplementedError(
             "a box split over GPUs (or chunked) takes neither bound_eig='batched' nor an eig_method, whatever m_stab "
@@ -206,12 +207,12 @@ def _rank_device() -> torch.device:
 
 
 def _slab(model, h0, box, T, dt, n_steps, save_every, generator, options, cell_fn, cell_chunk, *, group, device,
-          frames, precision, fields):
+          frames, precision, fields, graph="auto"):
     from .speedup_slab import rollout_speedup_slab
     stats: dict = {}
     out = rollout_speedup_slab(model, h0, box, T, dt, n_steps, save_every=save_every, generator=generator,
                                cell_fn=cell_fn, precision=precision, cell_chunk=cell_chunk, group=group,
-                               device=device, frames=frames, fields=fields, stats=stats, **options)
+                               device=device, frames=frames, fields=fields, stats=stats, graph=graph, **options)
     return out, stats
 
 
@@ -276,8 +277,9 @@ def run_split(engine, rho_hat0: torch.Tensor, boxes, T, dt, n_steps: int, *, sav
         with (torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext()):
             out, stats = _slab(engine.model, rho_hat0, box_rows[0], Ts[0], dts[0], n_steps, save_every, gens[0],
                                options, cell_fn, cell_chunk, group=SlabGroup(alone=True), device=dev,
-                               frames="rank0", precision=knobs["precision"], fields=fields)
-        engine.info = {**stats, **base, **record, "launch": "this process", "rhs": "fused", "graph": False}
+                               frames="rank0", precision=knobs["precision"], fields=fields, graph=knobs["graph"])
+        engine.info = {**stats, **base, **record, "launch": "this process", "rhs": "fused",
+                       "graph": stats.get("graph", False)}
         return out.unsqueeze(1)
     if dist.is_available() and not dist.is_initialized() and dist.is_torchelastic_launched():
         from .distributed import init_slab_group
@@ -313,8 +315,8 @@ def _under_torchrun(engine, mode, rho_hat0, box_rows, Ts, dts, n_steps, save_eve
         if mode == "box":
             out, stats = _slab(engine.model, rho_hat0, box_rows[0], Ts[0], dts[0], n_steps, save_every, gens[0],
                                options, cell_fn, cell_chunk, group=group, device=dev, frames="rank0",
-                               precision=engine._knobs["precision"], fields=fields)
-            engine.info = {**stats, **base, "launch": "torchrun", "rhs": "fused", "graph": False}
+                               precision=engine._knobs["precision"], fields=fields, graph=engine._knobs["graph"])
+            engine.info = {**stats, **base, "launch": "torchrun", "rhs": "fused", "graph": stats.get("graph", False)}
             return None if out is None else out.unsqueeze(1)
         return _rows_under_torchrun(engine, rho_hat0, box_rows, Ts, dts, n_steps, save_every, gens, fields, base,
                                     dev, group.rank, group.size)
@@ -455,7 +457,8 @@ def _spawned(engine, mode, rho_hat0, box_rows, Ts, dts, n_steps, save_every, gen
             gens[row].set_state(_state_tensor(state))
     workers = {"tf32_workers": [msgs[r]["tf32"] for r in sorted(msgs)]}
     if mode == "box":
-        engine.info = {**msgs[0]["info"], **base, **workers, "launch": "spawn", "rhs": "fused", "graph": False}
+        engine.info = {**msgs[0]["info"], **base, **workers, "launch": "spawn", "rhs": "fused",
+                       "graph": msgs[0]["info"].get("graph", False)}
     else:
         ranks = [msgs[r]["info"] for r in sorted(msgs)]
         engine.info = {**base, **workers, "launch": "spawn", "ranks": ranks, "loop_seconds": _slowest(ranks)}
@@ -559,7 +562,8 @@ def _work(rank: int, P: int, init: str, payload: dict, queue, tf32: dict) -> Non
         frames, stats = _slab(model, h0, payload["boxes"][0], payload["Ts"][0], payload["dts"][0],
                               payload["n_steps"], payload["save_every"], g, _decode(payload["options"]),
                               payload["cell_fn"], payload["cell_chunk"], group=SlabGroup(device=dev), device=dev,
-                              frames="local", precision=knobs["precision"], fields=payload["fields"])
+                              frames="local", precision=knobs["precision"], fields=payload["fields"],
+                              graph=knobs["graph"])
         ndim = h0.dim() - 2
         y0, y1 = _modes_slice(h0, ndim, P, rank)
         if ndim == 3:

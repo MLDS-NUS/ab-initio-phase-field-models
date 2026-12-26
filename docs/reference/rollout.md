@@ -249,7 +249,7 @@ Advanced options, which no run needs to set:
 | option | values | what it does |
 |---|---|---|
 | `cell_chunk` | `"auto"`, an int, `None` | `"auto"` evaluates the per-cell functions of a box in chunks of whole planes of cells only where the box would not fit in the GPU's memory whole ([Large boxes](#large-boxes)); an int is the largest number of cells per evaluation, rounded down to whole planes and at least one plane, `None` never chunks. A batch is never chunked |
-| `graph` | `"auto"`, `True`, `False` | capture each kind of step in a CUDA graph and replay it; `"auto"` does so on CUDA and steps without a graph where the capture fails, `True` raises there |
+| `graph` | `"auto"`, `True`, `False` | capture each kind of step in a CUDA graph and replay it; `"auto"` does so on CUDA and steps without a graph where the capture fails, `True` raises there. A box split over GPUs captures its step up to the state projection where its memory allows, and refuses `True` ([Several GPUs](#several-gpus-n_gpus)) |
 | `bound_eig` | `"auto"`, `"batched"`, `"exact"` | how `m_stab="bound"` with `refresh_every` recomputes its bound: on the GPU for every row at once (`"batched"`, which `"auto"` takes), or with `rollout_imex`'s own function row by row (`"exact"`) |
 | `eig_method` | `"auto"`, `"kernel"`, `"torch"`, `"eigvalsh"` | the eigenvalue solve of `"batched"` |
 
@@ -271,8 +271,8 @@ model's functions); `matrix_ops` and `mode_ops` (`"kernel"` or `"torch"`), with 
 (the reduced-precision kernel's agreement with the model's functions) and `tf32_caller` (the caller's TF32 flags);
 `fields` (the fields given); `loop_seconds`, the wall time of the stepping loop with setup and capture excluded (on
 several GPUs rank 0's, and for a batch split by rows the slowest GPU's; a box split over GPUs or chunked has no
-warm-up step before its loop, so there it includes the first steps' one-time costs,
-and a speed per step is best taken from the difference of two runs, as in the speed table below); and on
+warm-up step before its loop, so there it includes the first steps' one-time costs, the graph's capture among
+them, and a speed per step is best taken from the difference of two runs, as in the speed table below); and on
 several GPUs `n_gpus`, `split` (`"box"` or `"rows"`), `launch`, `tf32_workers` (spawned workers) and, for a box,
 `group_size` (the processes it is split over) and `projection_passes` (the state projection's passes, which a
 split box counts besides `projection_steps`) or, for rows, each GPU's own record under `ranks`. `setup_check` and
@@ -412,6 +412,7 @@ fluctuations.
 | the per-cell and per-mode kernels (`matrix_ops`, `mode_ops` `"kernel"`) against torch's products | round-off | the kernels add in another order (per cell or per mode, in registers) |
 | the projection's exit against a step that runs every pass | bit for bit | an admissible row keeps its state in every pass |
 | `n_gpus=2`, one box split, against one GPU | round-off: within `1e-5` relative in the tests (`1e-12` in float64); on H/He 480^3 and Fe/B 512^3 with both fields, five steps without noise, the densities within `4e-6` of their largest value, as close to a float64 run as the one-GPU run (`3e-6` against `3e-6` for H/He, `6e-6` against `7e-6` for Fe/B); in the timed runs (H/He and the rain column with noise, Fe/B without), within `1.4e-7` of the largest Fourier mode, the `k = 0` mode bit for bit | the transforms over slabs add in another order, one channel at a time |
+| `n_gpus=2`, one box split, with its CUDA graph against without | bit for bit | the same kernels |
 | `n_gpus=2`, rows, against the same block of rows on one GPU | round-off, bit for bit where both run in processes with the same history | a spawned worker is a fresh process, and on CUDA a run's last bits can depend on what ran before it in the process |
 | a chunked box against the same box unchunked, both through the slab loop | round-off on grids where the transform one channel at a time and the batched one differ (on CUDA, measured: 12x10, 16x16x24, 24^3, 32^3, 128^3, 192x192x256), bit for bit on others (16^3); the per-cell evaluation bit for bit with chunks of 2^20 cells, round-off with small chunks of the models' own functions | a chunked box transforms its flux and noise field one channel at a time, and the transform's rounding can depend on how many channels it takes together; a matrix product over fewer rows rounds differently |
 | a chunked box on one GPU against the engine | round-off | the slab loop's transforms |
@@ -431,16 +432,16 @@ A batch of `B` boxes advances every box by one step per step, so it gives `B` ti
 
 | system, grid | `B` | `rollout_imex` | `rollout_speedup` | `cell_fn="model"` | `n_gpus=2` |
 |---|---|---|---|---|---|
-| H/He 24^3 | 1 | 61.0 | 582 | 479 | 50.9 |
-| H/He 24^3 | 8 | 61.0 | 2,098 (262 each) | 1,601 (200 each) | 3,101 (388 each) |
-| H/He 24^3 | 36 | 61.0 | 3,084 (85.7 each) | 2,285 (63.5 each) | 5,439 (151 each) |
-| Fe/B 32^3 | 1 | 52.4 | 167 | 167 | 37.8 |
-| Fe/B 32^3 | 8 | 52.4 | 424 (53.0 each) | 424 (53.0 each) | 695 (86.8 each) |
-| Fe/B 32^3 | 36 | 52.4 | 509 (14.1 each) | 509 (14.1 each) | 971 (27.0 each) |
-| H/He 240^3 | 1 | 2.12 | 3.35 | 2.47 | 6.26 |
-| H/He 480^3 | 1 | 0.265 | 0.419 | 0.308 | 0.822 |
-| Fe/B 512^3 | 1 | out of memory | 0.130 | 0.131 | 0.248 |
-| rain column 192 x 192 x 256, both fields | 1 | 3.24 | 4.94 | 3.65 | 9.86 |
+| H/He 24^3 | 1 | 59.3 | 743 | 577 | 75.6 |
+| H/He 24^3 | 8 | 59.3 | 4,394 (549 each) | 2,511 (314 each) | 5,026 (628 each) |
+| H/He 24^3 | 36 | 59.3 | 8,866 (246 each) | 4,411 (123 each) | 13,148 (365 each) |
+| Fe/B 32^3 | 1 | 49.5 | 384 | 383 | 157 |
+| Fe/B 32^3 | 8 | 49.5 | 755 (94.4 each) | 753 (94.2 each) | 1,306 (163 each) |
+| Fe/B 32^3 | 36 | 49.5 | 863 (24.0 each) | 863 (24.0 each) | 1,666 (46.3 each) |
+| H/He 240^3 | 1 | 2.13 | 14.0 | 5.61 | 23.4 |
+| H/He 480^3 | 1 | 0.266 | 1.75 | 0.691 | 3.39 |
+| Fe/B 512^3 | 1 | out of memory | 0.207 | 0.207 | 0.391 |
+| rain column 192 x 192 x 256, both fields | 1 | 3.23 | 27.0 | 10.2 | 34.2 |
 
 The runs: the published H/He model with noise (Itô, amplitude `kB T` at 7000 K, filter width 2), `m_stab="max"` and
 the solver block of its declaration (trust-domain projection), `dt` 5 fs, `T` 7000 K (the rows of a batch at 7000,
@@ -451,19 +452,49 @@ column is `experiments/hhe/column.py`'s walled column at its declared settings, 
 at a time, so `B` boxes in turn give its `B = 1` figure in total. For Fe/B the default `cell_fn` is the model's
 own functions (its per-cell work is above the threshold), so the two middle columns run the same configuration;
 at 512^3 the default chunks its per-cell functions (2^21 cells per evaluation), on one GPU and on two, and
-`rollout_imex` does not fit on one H200.
+`rollout_imex` does not fit on one H200. The H/He state leaves the trust domain in every step, so its projection
+runs every pass; the rain column's projection acts in a growing share of the steps (in about half of the first 450
+and three quarters of the first 800), so its figures depend somewhat on how long the timed runs are.
 
-At every size the default run on one GPU was faster than `rollout_imex`. Splitting one box over two GPUs gave 1.9
-to 2.0 times one GPU on the boxes of 240^3 cells and more and on the rain column, and batches gain from two GPUs,
-which take a block of rows each. One small box split over two GPUs is slower than on one, and slower than
-`rollout_imex`: a split step runs without a CUDA graph and exchanges slabs between the GPUs several times per
-step, which a box of some ten thousand cells does not amortise.
+For one box, the default run on one GPU was 6.6 to 12.5 times faster than `rollout_imex`. Splitting one box over
+two GPUs gave 1.7 to 1.9 times one GPU on the boxes of 240^3 cells and more and 1.3 times on the rain column, and
+batches gain from two GPUs, which take a block of rows each (1.1 to 1.9 times per box). One small box split over two
+GPUs is slower than on one, though faster than `rollout_imex`: a split step exchanges slabs between the GPUs several
+times per step, which a box of some ten thousand cells does not amortise.
+
+Two more runs, the same protocol. H/He 480^3 from a state that stays inside the trust domain, where the
+projection's exit skips the rest of the projection in every step (mean densities 0.354 and 0.354, fluctuations of
+amplitude 0.01, a cell of 0.70711, against 0.40 and 0.38, 0.02 and 0.7071 for the H/He runs above): 3.07 ns/day on
+one GPU, 4.64 on two. Fe/B 320^3
+with noise (Itô, amplitude `kB T`, filter width 2, `m_stab="max"`, trust-domain projection, `clamp_rho` 1e-3, `dt`
+5 fs, `T` 1800 K, mean densities 0.0525 and 0.0525 with fluctuations of amplitude 0.01, cell 1.0009), the model's
+own functions by default: 1.80 ns/day on one GPU.
+
+**Precision modes.** `precision="tf32x3"` and `"fp16"` against the default `"fp32"`, the same protocol, ns/day:
+
+| run | GPUs | `"fp32"` | `"tf32x3"` | `"fp16"` |
+|---|---|---|---|---|
+| H/He 480^3, the speed table's run | 1 | 1.75 | 1.62 | 2.02 |
+| H/He 480^3, from the state inside the trust domain | 1 | 3.07 | 2.68 | 3.97 |
+| H/He 480^3, from the state inside the trust domain | 2 | 4.64 | 4.19 | 5.65 |
+| rain column, both fields | 1 | 27.0 | 24.7 | 30.1 |
+| rain column, both fields | 2 | 34.2 | 31.8 | 36.6 |
+| Fe/B 320^3 with noise (above), `cell_fn="kernel"` | 1 | 1.48 | 2.84 | 4.25 |
+| H/He 24^3, `B` = 1 | 1 | 743 | 745 | 751 |
+| H/He 24^3, `B` = 36, per box | 1 | 246 | 231 | 266 |
+| Fe/B 32^3 (the speed table's run, no noise), `cell_fn="kernel"`, `B` = 36, per box | 1 | 18.3 | 39.4 | refused |
+| Fe/B 32^3 with noise (as Fe/B 320^3 above), `cell_fn="kernel"`, `B` = 36, per box | 1 | 42.6 | 73.1 | 116 |
+
+Both modes need the cell kernel. For H/He, whose per-cell networks are small (3,792 multiply-adds per cell),
+`"tf32x3"` is slower than `"fp32"` or no faster, and `"fp16"` gains up to 1.3 times. For Fe/B, whose per-cell work is
+above the kernel threshold, the default is the model's own functions (1.80 ns/day at 320^3, 24.0 per box at 32^3
+with `B` = 36); the kernel with reduced products is faster than that (`"tf32x3"` 1.6 times at both sizes, `"fp16"`
+2.4 times at 320^3). `"fp16"` is for noisy ensembles only ([What is bit for bit](#what-is-bit-for-bit)).
 
 ### Memory
 
 The published H/He model on H200s (150.1 GB each), five steps with noise, `m_stab="max"`, the cell kernels and the
-per-mode kernels, from a state inside the trust domain (mean densities 0.354 and 0.354, fluctuations of
-amplitude 0.01, a cell of 0.70711): the largest boxes that ran and the peak that
+per-mode kernels, from the state inside the trust domain above: the largest boxes that ran and the peak that
 PyTorch's allocator reported per GPU (`torch.cuda.max_memory_allocated`), per cell of the box on one GPU (above the
 state, which was on the GPU before the call) and per cell of the GPU's slab on two.
 
@@ -487,6 +518,18 @@ own functions with autograd), not by the step. At 480^3 the default run took 24.
 - A model whose per-cell functions read a tensor back to the host (a Taylor local energy with
   `u_variable="difference"` reads its exponents with `.tolist()`) steps without a CUDA graph, which costs most
   on small boxes.
+- On a box split over GPUs, the graph's first two steps (the warm-up and the capture) run their exchanges
+  between the GPUs without the failure check: an error on one GPU there is not passed to the others, which
+  wait until the process group's timeout (ten minutes) and the run then fails without that error's message.
+  `graph=False` keeps the check in every step.
+- Triton compiles the noise draw of a split box (and the tiled cell kernels and the batched eigenvalue kernel)
+  into its cache, `TRITON_CACHE_DIR` (by default under the home directory), a new entry whenever the sizes and
+  offsets it is called with fall into a new pattern (Triton specialises on their divisibility by 16). On a
+  network file system, processes that write the same entry at the same moment can
+  fail to read it back: with 8 processes compiling the same kernel together, 40 of 200 compiles raised
+  `FileNotFoundError` or, in a new folder, an `ImportError` of Triton's own `cuda_utils.so` on an NFS folder,
+  none of 200 on a node-local disk. On a split box this fails one GPU's run, and in the graph's first two steps
+  the others then wait for the timeout (above). Keep `TRITON_CACHE_DIR` on a local disk.
 - `stabiliser_log` is refused.
 
 ### Several GPUs: `n_gpus`
@@ -500,9 +543,17 @@ are checked in the calling process before any worker starts, and each GPU moves 
 memory. The frames come back through a file in the temporary directory (`TMPDIR`), one copy of the trajectory.
 A box split over GPUs refuses `rhs="model"`, `graph=True`, `cell_fn="compile"`, the batched bound refresh
 (`bound_eig` and `eig_method` stay `"auto"`, and a refresh runs `rollout_imex`'s exact eigenvalues) and a model
-whose drift the fused right-hand side is not (the rule of `rhs="auto"`), all before any worker starts, and steps
-without a graph. A per-row `noise["kBT_noise"]` reaches each block of rows cut to its rows. Each worker runs with
-TF32 off and records the settings it ran with in `info["tf32_workers"]`.
+whose drift the fused right-hand side is not (the rule of `rhs="auto"`), all before any worker starts. With
+`graph="auto"` an unchunked split box captures each GPU's step up to the state projection in a CUDA graph: its
+first step runs as it is (a warm-up), its second is captured and replayed, and the later ones are replayed; the
+state projection, which decides on the host whether to act, runs outside the graph. The frames are bit for bit
+those without the graph. The graph keeps the step's memory in a pool of its own, so it is taken only where a
+GPU's estimated peak with it, the slab estimate above plus `GRAPH_BYTES_PER_CELL_SPECIES` (125) bytes per cell and
+species, is within 0.7 of the GPU's total memory (the smallest GPU the process sees, so that the ranks of one
+machine decide alike); that allowance was measured with the published H/He model and checked with the Fe/B model.
+A chunked box, split or on one GPU, steps without a graph. `info["graph"]` says whether the steps were replayed and
+`info["graph_error"]` why not. A per-row `noise["kBT_noise"]` reaches each block of rows cut to its rows. Each
+worker runs with TF32 off and records the settings it ran with in `info["tf32_workers"]`.
 
 Under `torchrun --nproc_per_node=N`, run the same script with `n_gpus=N`: the launch's processes are used,
 each on its local GPU, and rank 0 returns the frames while the others return `None`. A split box gathers each
