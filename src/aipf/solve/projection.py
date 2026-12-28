@@ -2,7 +2,7 @@
 ``hermitianize`` projects onto real-field half-spectra each step. ``project_state`` alternates one
 declared admissible set with an exact ``k=0`` mass restore, and applies no band mask. Modes:
 ``"floor"`` (``rho >= floor``), ``"box"`` (``lo <= rho <= hi``),
-``"domain"`` (the trust trapezoid, then clamped at ``lo > 0``)."""
+``"domain"`` (the nearest point of the trust domain, for any number of species, then clamped at ``lo > 0``)."""
 from __future__ import annotations
 
 import math
