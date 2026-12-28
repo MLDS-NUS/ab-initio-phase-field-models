@@ -40,7 +40,7 @@ it is not `fp32`: an fp32 run keeps the directory and manifest it always had, an
 | key | admissible | meaning |
 |---|---|---|
 | `clamp_rho` | float | the floor under the density `mu` and `M` are evaluated at |
-| `state_proj` | `floor`, `domain` | project the state onto `rho >= state_clamp`, or onto the system's trust trapezoid |
+| `state_proj` | `floor`, `domain` | project the state onto `rho >= state_clamp`, or onto the system's trust domain, for any number of species |
 | `state_clamp` | float | the floor of `floor`; the lower bound under `domain` with `headroom` |
 | `mass_restore` | `shift`, `headroom` | after the projection, write the `k = 0` mode back by a uniform shift, or restore it without taking a cell below the bound (`aipf.solve.project_state`) |
 | `noise_eval` | `ito`, `midpoint`, `kinetic` | where the noise amplitude is evaluated: at `rho^n`, or at a predictor advanced by half or all of the step |
@@ -84,9 +84,18 @@ standard normal per cell, direction and channel, with
 |---|---|---|
 | `floor` | `rho >= floor` per cell (`floor <= 0`: no projection) | `floor` |
 | `box` | `lo <= rho <= hi` per cell | `lo`, `hi` |
-| `domain` | the system's trust trapezoid | a `TrustDomain` and `lo > 0` for the mass restore |
+| `domain` | the system's trust domain, each cell to its nearest point | a `TrustDomain` and `lo > 0` for the mass restore |
 
 The semi-implicit scheme above takes `floor` and `domain` only.
+
+The trust domain is `rho_i >= 0`, `sum_i rho_i / inner_i >= 1`, `sum_i rho_i / outer_i <= 1`
+([system.md](system.md#trustdomain)). The projection is the Euclidean one, exact for any number of species: the
+nearest of the trapezoid's edges for two species, and otherwise `max(rho + s / c, 0)` with `c` the intercepts of
+the plane that `max(rho, 0)` fails (never both, as `inner_i < outer_i`) and `s` the number that puts the cell on
+that plane (`aipf.solve.trust_domain.nearest_in_domain`). A cell below the inner plane gains density in every
+species, one that is absent from the box (exactly zero) included. `headroom` takes that away again, as the
+species' mean, zero, is below `state_clamp`; under `shift` it stays as a field of zero mean, negative in some
+cells, so use `headroom` where a species is absent and the density can fall below the inner plane.
 
 Both schemes run a two-dimensional model (`model.ops.ndim == 2`): `rho_hat` `(1, n, Gx, Gy//2+1)` in a
 box `(2,)` for the semi-implicit one, `(B, 2)` boxes for the explicit ones, `kbt_field` `(Gx, Gy)`,
@@ -318,8 +327,10 @@ its own). An admissible row keeps its state in every pass, so skipping the rest 
 failed, the same operations run as before: the frames are bit for bit those of a step that runs every pass. A run
 whose state stays inside the trust domain (or above the floor) saves the rest of the projection in every step; a
 run that leaves the domain in every step pays the wait (on an H200, 0.8-4.6% of a step for H/He at 24^3 with 1 to
-36 rows). `info["projection_exit"]` is `True` (`None` for a run without a projection: the floor at
-`state_clamp <= 0`) and `info["projection_steps"]` counts the steps in which a row failed the first test.
+36 rows). Where it runs in every step, the whole projection adds 1.4 ms (`shift`) or 2.3 ms (`headroom`) to a step
+of 14.3 ms for 16 boxes of 32^3 with three species in float32 on an A100. `info["projection_exit"]` is `True`
+(`None` for a run without a projection: the floor at `state_clamp <= 0`) and `info["projection_steps"]` counts the
+steps in which a row failed the first test.
 
 ### The check of the per-cell function
 
@@ -405,7 +416,7 @@ fluctuations.
 | comparison | agreement | why |
 |---|---|---|
 | one box, `rhs="model"`, `state_proj="floor"`, against `rollout_imex`: with and without `v_ext` and `kbt_field`, every `noise_eval` and `m_stab`, refreshed or not, float32 and float64, CPU and CUDA (with the graph) | bit for bit | the same kernels in the same order |
-| the same with `state_proj="domain"` | round-off | the engine projects every cell (a graph cannot skip cells), `rollout_imex` only the cells outside the domain, so the distances to its edges round differently |
+| the same with `state_proj="domain"` | round-off | the engine projects every cell (a graph cannot skip cells), `rollout_imex` only the cells outside the domain, and for two species the distances to its edges then round differently |
 | `rhs="fused"`, with either `cell_fn`, against `rollout_imex` | round-off | the drift's sums run in another order (in the kernel, in registers per cell) |
 | a row of a batch against its one-box run | round-off | the networks' matrix products and the transforms see a larger batch |
 | CUDA graph against no graph; `refresh_every` against chained calls; the caller's TF32 flags on against off | bit for bit | the same operations |

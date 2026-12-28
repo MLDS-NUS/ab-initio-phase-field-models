@@ -219,7 +219,7 @@ from aipf.solve.declare import UNDECLARED
 from aipf.solve.noise import build_noise_filter, check_depth
 from aipf.solve.precision import working_dtypes
 from aipf.solve.projection import STATE_PROJ_ITERS, check_state_projection
-from aipf.solve.trust_domain import in_domain
+from aipf.solve.trust_domain import in_domain, nearest_in_domain
 from aipf.spectral import (CHANNEL_LAST, CHANNEL_SECOND, DC, FLUX_EINSUM, MATRIX_LAST,
                            exact_mode_indices, half_spectrum_grid, k_squared, model_ndim)
 
@@ -1396,19 +1396,15 @@ class SpeedUpSPDE:
         # the projection's lower bound as a device scalar (aipf.solve.projection reads it the same way)
         self.lo_t = torch.as_tensor(float(self.state_clamp), dtype=self.real, device=self.device)
         if self.state_proj == "domain":
-            if self.domain.n_species != 2:
-                raise NotImplementedError(
-                    f"project_trust_domain's closed-form edge projection is exact "
-                    f"only at n_species=2 (a 4-edge trapezoid); domain has "
-                    f"n_species={self.domain.n_species}")
             in_domain(torch.zeros(1, n, dtype=self.real), self.domain)    # raises as the projection would
             dom = self.domain
             kw = dict(dtype=self.real, device=self.device)
             self.dom_inner = torch.as_tensor(dom.inner, **kw)
             self.dom_outer = torch.as_tensor(dom.outer, **kw)
-            (inner_h, inner_k), (outer_h, outer_k) = dom.inner, dom.outer
-            self.dom_verts = torch.tensor([(inner_h, 0.0), (outer_h, 0.0), (0.0, outer_k), (0.0, inner_k)], **kw)
-            self.dom_verts_next = self.dom_verts.roll(-1, dims=0)
+            if n == 2:                                                # the corners of the edge loop's trapezoid
+                (inner_h, inner_k), (outer_h, outer_k) = dom.inner, dom.outer
+                self.dom_verts = torch.tensor([(inner_h, 0.0), (outer_h, 0.0), (0.0, outer_k), (0.0, inner_k)], **kw)
+                self.dom_verts_next = self.dom_verts.roll(-1, dims=0)
             if self.mass_restore == "headroom":
                 check_state_projection("domain", UNDECLARED, self.domain, lo=float(self.state_clamp))
         elif self.state_proj == "floor" and self.mass_restore == "headroom":
@@ -1749,7 +1745,10 @@ class SpeedUpSPDE:
         return torch.where(self.dc_mask, dc.view(self.B, self.n, *(1,) * self.ndim), out)
 
     def _nearest_on_domain(self, p):
-        """``project_trust_domain``'s edge loop on every row of ``p`` ``(B, C, 2)``, same formulas."""
+        """``project_trust_domain``'s projection of every row of ``p`` ``(B, C, n)``: its edge loop for two species,
+        same formulas, and :func:`aipf.solve.trust_domain.nearest_in_domain`, the function it calls, otherwise."""
+        if self.n != 2:
+            return nearest_in_domain(p, self.dom_inner, self.dom_outer)
         a, b = self.dom_verts, self.dom_verts_next
         best_d = best_q = None
         for i in range(4):
