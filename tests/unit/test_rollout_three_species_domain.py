@@ -1,5 +1,5 @@
 """The trust-domain state projection on a three-species rollout: :func:`aipf.rollout.speedup.rollout_speedup`, and
-its slab loop in one process, against :func:`aipf.rollout.imex.rollout_imex`.
+its slab loop in one process and over two, against :func:`aipf.rollout.imex.rollout_imex`.
 
 Three rows of one small model leave the domain in different ways: ``low`` has its mean density just above the inner
 plane, so its thin cells fall below it; ``high`` just under the outer plane; ``absent`` has no third species (exactly
@@ -117,6 +117,31 @@ def test_the_slab_loop_in_one_process_is_rollout_imex(device, name, mass_restore
                                cell_chunk=128, group=SlabGroup(alone=True), **kw)
     assert stats["projection_steps"] == STEPS
     assert _err(out, ref.to(out.device)) < TOL[torch.float32]
+
+
+def split_box(dev):
+    """What each rank of the split-box test runs (:func:`dist_checks.check_three_species_domain`): every row with both
+    mass restores as one box over the ranks; ``{case: (error against rollout_imex, steps the projection acted in)}``."""
+    out = {}
+    for dtype in (torch.float32, torch.float64):
+        model = near_threshold_model(3, 16, 2, "mlp").to(dev, dtype)
+        for name, h0 in zip(MEANS, _rows(dev, dtype)):
+            for mass_restore in ("shift", "headroom"):
+                kw, stats = _kw(mass_restore), {}
+                got = rollout_speedup_slab(model, h0, BOX, T, DT, STEPS, generator=_gens(dev)[0], stats=stats,
+                                           group=SlabGroup(), **kw)
+                ref = rollout_imex(model, h0, BOX, T, DT, STEPS, generator=_gens(dev)[0], **kw)
+                out[str(dtype), name, mass_restore] = (None if got is None else _err(got, ref.to(got.device)),
+                                                       stats["projection_steps"])
+    return out
+
+
+def test_a_box_split_over_two_processes_is_rollout_imex(tmp_path):
+    res = dist_checks.spawn(2, str(tmp_path), names={"three_species_domain"})["three_species_domain"]
+    assert "error" not in res, res.get("error")
+    assert len(res) == 2 * 2 * len(MEANS) and all(steps == STEPS for _, steps in res.values())
+    for (dtype, name, mass_restore), (err, _) in res.items():
+        assert err < {str(d): tol for d, tol in TOL.items()}[dtype], (dtype, name, mass_restore, err)
 
 
 @pytest.mark.parametrize("fast", [False, True])

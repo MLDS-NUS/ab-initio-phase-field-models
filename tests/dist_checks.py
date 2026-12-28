@@ -280,6 +280,12 @@ def check_rows(dev) -> dict:
     return {"n": len(got), "bitwise": [bool(torch.equal(a, b)) for a, b in zip(got, alone)]}
 
 
+def check_three_species_domain(dev) -> dict:
+    """The three-species rows of ``tests/unit/test_rollout_three_species_domain.py``, each a box split over the ranks."""
+    import test_rollout_three_species_domain as cases    # on the path a spawned process takes from the test's
+    return cases.split_box(dev)
+
+
 def check_options(dev) -> dict:
     """The run options the other checks leave out: ``m_stab="max"`` re-frozen, ``cell_chunk``, a
     ``stabilizer_mobility`` hook (re-frozen too), and a run handed this rank's modes (``grid=``) returning them
@@ -979,6 +985,7 @@ CHECKS = {"transforms": check_transforms, "noise": check_noise, "rollout_3d": ch
 #: Run only when named.
 EXTRA = {"noise_cuda": check_noise_cuda, "speedup_slab": check_speedup_slab, "n_gpus": check_n_gpus,
          "noise_factor_failures": check_noise_factor_failures, "slab_graph": check_slab_graph,
+         "three_species_domain": check_three_species_domain,
          "noise_factor_failures_graph": lambda dev: check_noise_factor_failures(dev, graph=True)}
 
 
