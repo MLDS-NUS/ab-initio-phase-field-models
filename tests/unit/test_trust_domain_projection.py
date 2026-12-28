@@ -113,6 +113,50 @@ def test_the_projected_rows_satisfy_the_constraints_and_stay_where_they_are(name
     assert torch.equal(r[inside], p[inside])                                       # bit for bit
 
 
+def _off_the_plane(r, p, domain):
+    """How far each projected row ``r`` is from the plane that ``max(p, 0)`` fails: ``|sum r / c - 1|`` in float64, with
+    the intercepts ``c`` as ``r``'s dtype holds them."""
+    inner, outer = (torch.tensor(v, dtype=p.dtype, device=p.device) for v in (domain.inner, domain.outer))
+    low = (p.clamp(min=0.0) / inner).sum(-1, keepdim=True) < 1.0
+    return ((r.double() / torch.where(low, inner, outer).double()).sum(-1) - 1.0).abs()
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("small", [0, 1, 2])
+def test_a_species_at_zero_stays_there_beside_much_larger_intercepts(small, device, dtype):
+    """Cells a few ulps below the inner plane without the species whose intercepts are 100 times smaller: it leaves
+    zero within round-off of where the plane is reached, and one ulp of density in it counts 100 times on the plane."""
+    inner = torch.tensor([0.47, 0.53, 0.41], dtype=torch.float64)
+    inner[small] /= 100.0
+    domain = TrustDomain(inner=inner.tolist(), outer=(2.0 * inner).tolist())
+    eps = torch.finfo(dtype).eps
+    g = torch.Generator().manual_seed(4)
+    x = torch.rand(20000, 1, dtype=torch.float64, generator=g)
+    ulps = torch.randint(1, 5, (20000, 1), generator=g).double()
+    others = [i for i in range(3) if i != small]
+    p = torch.zeros(20000, 3, dtype=torch.float64)
+    p[:, others] = inner[others] * torch.cat([x, 1.0 - x], 1) * (1.0 - ulps * eps)
+    p = p.to(device, dtype)
+    p = p[~in_domain(p, domain)]
+    assert len(p) > 5000 and bool((p[:, small] == 0.0).all())
+    assert float(_off_the_plane(project_trust_domain(p, domain), p, domain).max()) <= 16 * eps
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", MORE_THAN_TWO)
+def test_rows_far_outside_land_on_the_plane(name, device, dtype):
+    """However far a row is, its projection is on the plane at round-off (where on the plane, it can only know to the
+    round-off of the row itself)."""
+    domain = DOMAINS[name]
+    for size in (1.0, 1e3, 1e6):
+        p = (size * _rows(domain, seed=6)[:500] / max(domain.outer)).to(device, dtype)
+        p = p[~in_domain(p.clamp(min=0.0), domain)]                            # else max(p, 0) is the projection
+        assert len(p) > 200
+        assert float(_off_the_plane(project_trust_domain(p, domain), p, domain).max()) <= 16 * torch.finfo(dtype).eps
+
+
 @pytest.mark.parametrize("name", list(DOMAINS))
 def test_a_field_inside_the_domain_is_returned_itself(name):
     """The rollouts' projections read "every cell is admissible" from the identity of the returned tensor."""

@@ -52,8 +52,10 @@ def nearest_in_domain(p: torch.Tensor, inner: torch.Tensor, outer: torch.Tensor)
     the projection: where ``max(p, 0)`` satisfies both inequalities it is the projection; elsewhere, with ``c`` the
     intercepts of the plane it fails, ``rho = max(p + s / c, 0)`` with the number ``s`` that gives
     ``sum_i rho_i / c_i = 1``. That sum grows with ``s``, and species ``i`` leaves zero at ``s = -t_i``,
-    ``t_i = p_i c_i``: so ``rho_i > 0`` exactly where the sum at ``s = -t_i`` is below one, and ``s`` follows from
-    those species alone (the one of the largest ``t_i`` is always among them, its sum being zero).
+    ``t_i = p_i c_i``: so ``rho_i > 0`` exactly where the sum at ``s = -t_i`` is below one. The other species are set
+    to zero, and with ``s`` solved from those that are positive, ``w_j = 1 / c_j^2`` for them and zero for the rest,
+    ``rho_i = (1 - sum_j (t_j - t_i) w_j) / (c_i sum_j w_j)``. In these differences a row lands on the plane at
+    round-off however far ``p`` is from it and however uneven the intercepts are, which ``p + s / c`` does not.
 
     A fixed sequence of elementwise operations and sums over the species, ``n^2`` numbers per row: no sort, no
     iteration and no wait on the host, so that a CUDA graph can capture it. A row with a NaN keeps one."""
@@ -63,11 +65,12 @@ def nearest_in_domain(p: torch.Tensor, inner: torch.Tensor, outer: torch.Tensor)
     del q
     c = torch.where(low, inner, outer)
     t, w = p * c, c ** -2
-    at = (t.unsqueeze(-2) - t.unsqueeze(-1)).clamp_(min=0.0).mul_(w.unsqueeze(-2)).sum(dim=-1)   # at s = -t_i
-    zero = at >= 1.0
-    num = 1.0 - (p / c).masked_fill_(zero, 0.0).sum(dim=-1, keepdim=True)
-    s = num / w.masked_fill_(zero, 0.0).sum(dim=-1, keepdim=True)
-    return torch.where(low | high, s, 0.0).div(c).add_(p).clamp_(min=0.0)
+    # t_j - t_i is built twice, so that one array of n^2 numbers per row is held at a time
+    zero = (t.unsqueeze(-2) - t.unsqueeze(-1)).clamp_(min=0.0).mul_(w.unsqueeze(-2)).sum(dim=-1) >= 1.0
+    w = w.masked_fill(zero, 0.0)
+    num = 1.0 - (t.unsqueeze(-2) - t.unsqueeze(-1)).mul_(w.unsqueeze(-2)).sum(dim=-1)
+    rho = (num / (c * w.sum(dim=-1, keepdim=True))).masked_fill(zero, 0.0)
+    return torch.where(low | high, rho, p).clamp_(min=0.0)
 
 
 def project_trust_domain(rho: torch.Tensor, domain: TrustDomain) -> torch.Tensor:
