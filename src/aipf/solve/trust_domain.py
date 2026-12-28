@@ -17,7 +17,7 @@ def in_domain(rho: torch.Tensor, domain: Optional[TrustDomain],
     if domain is None:
         raise ValueError(
             "in_domain requires a declared TrustDomain: core carries no "
-            "default trapezoid corners. A system's "
+            "default intercepts. A system's "
             "trust domain belongs in that system's own experiment module, "
             "e.g. experiments/<name>/system.py, not in aipf.solve.")
     if rho.shape[-1] != domain.n_species:
@@ -36,7 +36,7 @@ def in_domain(rho: torch.Tensor, domain: Optional[TrustDomain],
         if T is None:
             raise ValueError(
                 f"domain declares T_range={domain.T_range!r} but no T was "
-                f"given: this domain's density trapezoid is not the whole "
+                f"given: this domain's density region is not the whole "
                 f"predicate")
         lo, hi = domain.T_range
         T_t = torch.as_tensor(T, dtype=rho.dtype, device=rho.device)

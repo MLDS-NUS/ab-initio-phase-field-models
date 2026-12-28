@@ -95,7 +95,10 @@ the plane that `max(rho, 0)` fails (never both, as `inner_i < outer_i`) and `s` 
 that plane (`aipf.solve.trust_domain.nearest_in_domain`). A cell below the inner plane gains density in every
 species, one that is absent from the box (exactly zero) included. `headroom` takes that away again, as the
 species' mean, zero, is below `state_clamp`; under `shift` it stays as a field of zero mean, negative in some
-cells, so use `headroom` where a species is absent and the density can fall below the inner plane.
+cells, so use `headroom` where a species is absent and the density can fall below the inner plane. Under both, the
+part of the move that went into the absent species is missing from the others, so the cell ends farther below the
+plane than with a domain of the present species alone: a binary system run in a three-species model with this
+projection is not the run of the two-species model.
 
 Both schemes run a two-dimensional model (`model.ops.ndim == 2`): `rho_hat` `(1, n, Gx, Gy//2+1)` in a
 box `(2,)` for the semi-implicit one, `(B, 2)` boxes for the explicit ones, `kbt_field` `(Gx, Gy)`,
@@ -327,10 +330,13 @@ its own). An admissible row keeps its state in every pass, so skipping the rest 
 failed, the same operations run as before: the frames are bit for bit those of a step that runs every pass. A run
 whose state stays inside the trust domain (or above the floor) saves the rest of the projection in every step; a
 run that leaves the domain in every step pays the wait (on an H200, 0.8-4.6% of a step for H/He at 24^3 with 1 to
-36 rows). Where it runs in every step, the whole projection adds 1.4 ms (`shift`) or 2.3 ms (`headroom`) to a step
-of 14.3 ms for 16 boxes of 32^3 with three species in float32 on an A100. `info["projection_exit"]` is `True`
-(`None` for a run without a projection: the floor at `state_clamp <= 0`) and `info["projection_steps"]` counts the
-steps in which a row failed the first test.
+36 rows). `info["projection_exit"]` is `True` (`None` for a run without a projection: the floor at
+`state_clamp <= 0`) and `info["projection_steps"]` counts the steps in which a row failed the first test.
+
+What the whole trust-domain projection costs in a step in which it runs does not depend on the model. For boxes of
+32^3 cells with three species in float32 on an A100 it is 1.6 ms (`shift`) or 2.5 ms (`headroom`) for 16 boxes, and
+0.45 ms or 0.6 ms for one. Its share of the step depends on the model: with a local net of about 25,000
+multiply-adds per cell it adds 11% or 17% to a step of 16 boxes (14.3 ms) and 39% or 52% to a step of one (1.2 ms).
 
 ### The check of the per-cell function
 

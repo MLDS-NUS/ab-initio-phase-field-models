@@ -64,13 +64,13 @@ def declared(system: System, driver: str,
 
 
 def trust_domain(system: System) -> TrustDomain:
-    """The density trapezoid of ``system.trust_domain``; the rollout projects at fixed ``T``, so
+    """The densities of ``system.trust_domain``; the rollout projects at fixed ``T``, so
     ``T_range`` is not carried. A system that declares no domain is refused."""
     domain = system.trust_domain
     if domain is None:
         raise ValueError(
             f"system {system.name!r} declares no trust_domain: the rollout "
-            f"state projection needs the density trapezoid")
+            f"state projection needs its intercepts")
     return TrustDomain(inner=domain.inner, outer=domain.outer)
 
 

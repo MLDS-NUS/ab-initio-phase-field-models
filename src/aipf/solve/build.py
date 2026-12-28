@@ -81,7 +81,7 @@ def _check_bounds(system: System, state_proj: str,
             f"exists to remove.")
     if state_proj != "domain" and "domain" in declared:
         raise ValueError(
-            f"domain= is read only by state_proj='domain' (the trapezoid "
+            f"domain= is read only by state_proj='domain' (the domain "
             f"the projection is onto); state_proj={state_proj!r} would "
             f"ignore it.")
     floor = declared["lo"] if state_proj == "floor" else UNDECLARED

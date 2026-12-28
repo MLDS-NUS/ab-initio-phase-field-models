@@ -73,7 +73,7 @@ def check_state_projection(state_proj, floor, domain, *, lo=UNDECLARED,
             "rho >= floor), 'box' (project "
             "onto lo <= rho <= hi) or 'domain' "
             "(Euclidean projection onto the experiment's declared trust "
-            "trapezoid, which is what the published rollouts used). "
+            "domain, which is what the published rollouts used). "
             "There is no default, deliberately -- see aipf.solve.declare.")
     if state_proj not in STATE_PROJ_MODES:
         raise ValueError(
@@ -95,7 +95,7 @@ def check_state_projection(state_proj, floor, domain, *, lo=UNDECLARED,
         if domain is None:
             raise ValueError(
                 "state_proj='domain' requires a declared TrustDomain: this "
-                "package's core carries no trapezoid corners, so there is "
+                "package's core carries no domain intercepts, so there is "
                 "nothing for it to fall back to. See "
                 "aipf.solve.trust_domain.")
         if not isinstance(domain, TrustDomain):
@@ -104,8 +104,8 @@ def check_state_projection(state_proj, floor, domain, *, lo=UNDECLARED,
                 f"got {type(domain).__name__}")
         if lo is UNDECLARED or not (float(lo) > 0.0):
             raise ValueError(
-                "state_proj='domain' projects onto a trapezoid whose two "
-                "edges lie ON the axes, so a density can leave it at zero "
+                "state_proj='domain' projects onto a domain bounded by "
+                "rho >= 0, so a density can leave it at zero "
                 "or slightly negative; pass lo=<positive float> for the "
                 "mass restore, or state_proj='floor' / 'box'")
     elif state_proj == "box":
@@ -185,7 +185,7 @@ def project_state_uniform_shift(rho_hat: torch.Tensor, ops: SpectralOps, *,
     if state_proj == "domain" and not isinstance(domain, TrustDomain):
         raise ValueError(
             "state_proj='domain' requires a declared TrustDomain; core "
-            "carries no trapezoid corners")
+            "carries no domain intercepts")
     floor = float(floor)
     if state_proj == "floor" and floor <= 0.0:
         return rho_hat

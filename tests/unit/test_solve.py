@@ -1872,7 +1872,7 @@ def test_restore_mass_clamps_rather_than_undershoots_an_impossible_target():
 
 def test_domain_projection_without_lo_is_refused_naming_the_reason():
     dom = _toy_trust_domain()
-    with pytest.raises(ValueError, match="edges.*axes.*lo="):
+    with pytest.raises(ValueError, match="bounded by rho >= 0.*lo="):
         check_state_projection("domain", UNDECLARED, dom, lo=UNDECLARED)
 
 
