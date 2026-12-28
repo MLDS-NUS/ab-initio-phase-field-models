@@ -99,7 +99,7 @@ table declared under the raw tier.
 | `mobility` | `Mobility(form, T_form, kwargs)`: `form` one of `mlp_scaled`, `mlp`, `mlp_rho_t`, `constant`, `gamma`, `fixed`, `lattice_scalar`; `T_form` `none` or `arrhenius` |
 | `md_settings` | `{campaign: MdSettings(units, skin, neigh_modify, thermo_every, T_damp, P_damp, pressure_scale)}`, or `{}` |
 | `noise` | `Noise(mode="gaussian" or "none", m_stab="mean" or "max")`, or `None` |
-| `trust_domain` | `TrustDomain(inner=(...), outer=(...), T_range=(T_min, T_max) or None)`, one positive intercept per channel, or `None` |
+| `trust_domain` | `TrustDomain(inner=(...), outer=(...), T_range=(T_min, T_max) or None)`, one positive intercept per channel, `inner` below `outer` in every channel, or `None` |
 | `variants` | `{name: Variant(functional, mobility, checkpoint, defaults)}`, or `{}` |
 | `variant_name` | never declared: `System.variant(name)` sets it on the system it returns; `None` is the production model |
 

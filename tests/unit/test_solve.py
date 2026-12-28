@@ -604,6 +604,13 @@ def test_trust_domain_rejects_a_non_positive_intercept(n_species):
         TrustDomain(inner=inner, outer=outer_bad)
 
 
+@pytest.mark.parametrize("inner, outer", [((0.1, 0.2, 0.3), (0.4, 0.2, 0.5)), ((0.1, 0.6), (0.4, 0.5)),
+                                          ((0.5,), (0.5,)), ((0.1, float("nan")), (0.4, 0.5))])
+def test_trust_domain_rejects_an_inner_intercept_not_below_the_outer_one(inner, outer):
+    with pytest.raises(ValueError, match="must be below outer="):
+        TrustDomain(inner=inner, outer=outer)
+
+
 def test_in_domain_at_n_species_1_is_an_interval():
     domain = TrustDomain(inner=(0.2,), outer=(0.8,))
     rho = torch.tensor([[0.1], [0.2], [0.5], [0.8], [0.9]])

@@ -226,7 +226,7 @@ class Checkpoint:
 @dataclass(frozen=True)
 class TrustDomain:
     """``rho_i >= 0``, ``sum_i rho_i / inner_i >= 1``, ``sum_i rho_i / outer_i <= 1``: per-channel axis
-    intercepts (strictly positive, channel order), plus an optional ``(T_min, T_max)``."""
+    intercepts (strictly positive, ``inner_i < outer_i``, channel order), plus an optional ``(T_min, T_max)``."""
 
     inner: tuple[float, ...]
     outer: tuple[float, ...]
@@ -250,6 +250,12 @@ class TrustDomain:
                     f"{label}={vals!r} must be strictly positive in every "
                     f"channel: an intercept of zero or less makes "
                     f"rho_i / {label}_i undefined or sign-reversed")
+        if not all(a < b for a, b in zip(inner, outer)):
+            raise ValueError(
+                f"inner={inner!r} must be below outer={outer!r} in every "
+                f"channel: where inner_i >= outer_i, species i alone has no "
+                f"range of densities inside the domain, and the domain's "
+                f"two planes meet")
         if self.T_range is not None:
             lo, hi = (float(v) for v in self.T_range)
             object.__setattr__(self, "T_range", (lo, hi))

@@ -111,10 +111,11 @@ published architecture trained from scratch with the default settings
 
     TrustDomain(inner, outer, T_range=None)
 
-The density trapezoid `rho_i >= 0`, `sum_i rho_i / inner_i >= 1`, `sum_i rho_i / outer_i <= 1`, with
-one strictly positive intercept per channel on each edge, in channel order, and an optional
-`(T_min, T_max)`. Training draws the convexity penalty's probe points from it, and the rollout
-projects its state onto it. A declared domain has one intercept per channel of the system.
+The densities `rho_i >= 0`, `sum_i rho_i / inner_i >= 1`, `sum_i rho_i / outer_i <= 1` (a trapezoid
+for two species), with one strictly positive intercept per channel on each plane, in channel order and
+`inner_i < outer_i` in every channel (refused otherwise), and an optional `(T_min, T_max)`. Training
+draws the convexity penalty's probe points from it, and the rollout projects its state onto it. A
+declared domain has one intercept per channel of the system.
 
 ## Noise
 
