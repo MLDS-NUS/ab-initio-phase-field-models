@@ -315,6 +315,8 @@ gains nothing.
 
 `defaults["training"]["tables"]` holds the keywords of `AnchorTables.load`. A relative path is looked
 for under `experiments/<system>/anchors/` first, then under the raw root. `key` picks the layout.
+[anchors.md](anchors.md) gives the fixed procedure that measures the pressure-keyed mobility and structure
+tables of a mixture, and the `columns` block that reads them.
 
 `key: "pressure"`, one file per pressure, rows that carry their densities (feeds `L_M`, `L_S`,
 `L_bulk`, `L_P`):

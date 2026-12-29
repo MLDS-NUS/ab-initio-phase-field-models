@@ -7,7 +7,9 @@ declaration is defaulted on the system's behalf: a command that needs a key the 
 declare refuses, naming the key and the block it belongs in. Start from the closest shipped system:
 `experiments/lj/system.py` (one field, a pair-potential MD deck, two baseline variants) or
 `experiments/feb/system.py` and `experiments/hhe/system.py` (two fields, a machine-learned
-potential, anchor tables, a trust domain; H/He also rollouts and noise).
+potential, anchor tables, a trust domain; H/He also rollouts and noise). To measure the anchor tables of
+a new mixture, follow [../reference/anchors.md](../reference/anchors.md): the system chooses the numbers,
+the method is fixed.
 
 ## A minimal system
 

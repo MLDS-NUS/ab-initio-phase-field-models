@@ -185,6 +185,7 @@ aipf.toml.example  the template of the local, untracked aipf.toml
 | [Data](docs/reference/data.md) | the data farm, its manifest, Fourier modes |
 | [Functionals](docs/reference/functional.md) | the free-energy models and how a system declares one |
 | [Mobility](docs/reference/mobility.md) | the Onsager mobility and its forms |
+| [Measuring the anchor tables](docs/reference/anchors.md) | the structure factor and mobility of a mixture, by one fixed procedure |
 | [Training](docs/reference/training.md) | losses, anchors, the run directory |
 | [Diagnosis](docs/reference/diagnose.md) | the stages and what each writes |
 | [Rollouts](docs/reference/rollout.md) | phase-field runs from an archived MD run, compared with it |
