@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from numbers import Integral, Real
 
 import numpy as np
+from scipy.optimize import least_squares
 
 from .anchors import concentration_weights, ideal_concentration_matrix
 from .extract_modes import reference_box, wavevectors
@@ -34,6 +35,9 @@ POOL_K_RTOL = 0.01
 
 #: Largest asymmetry of a covariance's real part, relative to ``sqrt(C_aa C_bb)``.
 _SYMMETRY_RTOL = 1e-6
+
+#: Smallest eigenvalue a straight-line start may have, relative to the largest eigenvalue of ``S_cc(k)^-1``.
+_START_FLOOR = 1e-3
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -223,3 +227,222 @@ def concentration_structure_factor(sf: ShellStructureFactor, counts) -> tuple[np
     z = np.atleast_2d(concentration_weights(x))
     ideal = np.array([[x[0] * x[1]]]) if x.size == 2 else ideal_concentration_matrix(x)
     return z @ sf.S @ z.T / (total / sf.volume), ideal
+
+
+@dataclass(frozen=True)
+class ConcentrationFit:
+    """``S_cc(k) = [A + k^2 L]^-1`` fitted to one curve: ``S_cc0 = A^-1`` and ``gamma`` ``(m,)``, ascending.
+
+    ``sigma`` is the standard error of each element of ``S_cc0`` and ``n_shells`` the number of shells fitted.
+    When ``converged`` is False every array is NaN and ``reason`` says why; otherwise ``reason`` is empty.
+    """
+
+    S_cc0: np.ndarray
+    A: np.ndarray
+    L: np.ndarray
+    sigma: np.ndarray
+    gamma: np.ndarray
+    n_shells: int
+    converged: bool
+    reason: str
+
+
+class _FactoredLeastSquares:
+    """The least-squares problem ``W(k) = [A + k^2 L]^-1`` in a form an unconstrained solver can take.
+
+    ``A = C C^T`` and ``L = D D^T`` with C and D lower triangular, so both are positive semi-definite whatever
+    the ``p = m (m + 1)`` parameters, the lower triangle of C and then of D. The residual is the lower triangle
+    of ``n_s (W - model)`` with the off-diagonals times ``sqrt(2)``: its squares sum over all matrix elements.
+
+    A Gauss-Newton solver takes ``J^T J`` for the second derivative of the cost and drops
+    ``sum_i r_i Hessian(r_i)``. That fails at the edge of the constraints, where an unstable run ends: if an
+    eigenvalue of A or L is zero, a column of C or D is zero, and so is the derivative of the product by that
+    column. J then says that the column costs nothing, the steps overshoot, and the solver stalls. The dropped
+    term is what holds the column at zero. :meth:`jacobian` therefore appends ``p`` rows ``B`` with ``B^T B`` its
+    positive part, and :meth:`residual` appends ``p`` zeros. The zeros leave the cost and its gradient
+    ``J^T r`` exactly as they were, so the minimum is the same and only the path to it is shorter.
+    """
+
+    def __init__(self, k, W, n_modes) -> None:
+        m = W.shape[1]
+        self.W = W
+        self.n_modes = n_modes
+        #: What multiplies A and L in the model, shell by shell: ``(2, s)``.
+        self.powers = np.stack([np.ones_like(k), k ** 2])
+        self.rows, self.cols = np.tril_indices(m)
+        self.q = self.rows.size
+        self.weight = n_modes[:, None] * np.where(self.rows == self.cols, 1.0, math.sqrt(2.0))
+        #: ``unit[e]`` is the change of C or D with parameter ``e``, ``basis[e]`` of A or L with its element ``e``.
+        self.unit = np.zeros((self.q, m, m))
+        self.unit[np.arange(self.q), self.rows, self.cols] = 1.0
+        self.basis = np.maximum(self.unit, self.unit.transpose(0, 2, 1))
+
+    def parameters(self, A, L) -> np.ndarray:
+        """The parameters of two positive definite matrices; ``LinAlgError`` if one is not."""
+        return np.linalg.cholesky(np.stack([A, L]))[:, self.rows, self.cols].ravel()
+
+    def factors(self, parameters) -> np.ndarray:
+        """``(2, m, m)``: C and D."""
+        out = np.zeros((2, *self.W.shape[1:]))
+        out[:, self.rows, self.cols] = parameters.reshape(2, self.q)
+        return out
+
+    def model(self, parameters) -> np.ndarray:
+        factors = self.factors(parameters)
+        try:
+            return np.linalg.inv(np.einsum("gs,gab->sab", self.powers, factors @ factors.transpose(0, 2, 1)))
+        except np.linalg.LinAlgError:
+            return np.full_like(self.W, np.inf)  # the solver shortens a step that is not finite
+
+    def misfit(self, parameters) -> np.ndarray:
+        """The residual of the data alone, ``N = s m (m + 1) / 2`` long."""
+        return (self.weight * (self.W - self.model(parameters))[:, self.rows, self.cols]).ravel()
+
+    def matrix_jacobian(self, parameters) -> np.ndarray:
+        """``(N, p)``: the derivative of the misfit by the lower triangles of A and of L themselves."""
+        model = self.model(parameters)[:, None]
+        by_element = (model @ self.basis @ model)[:, :, self.rows, self.cols]
+        return np.einsum("gs,sen,sn->snge", self.powers, by_element, self.weight).reshape(-1, 2 * self.q)
+
+    def chain(self, parameters) -> np.ndarray:
+        """``(p, p)``: the derivative of the lower triangles of A and L by the parameters, ``dC C^T + C dC^T``."""
+        out = np.zeros((2, self.q, 2, self.q))
+        for g, factor in enumerate(self.factors(parameters)):
+            half = self.unit @ factor.T
+            out[g, :, g, :] = (half + half.transpose(0, 2, 1))[:, self.rows, self.cols].T
+        return out.reshape(2 * self.q, 2 * self.q)
+
+    def second_order(self, parameters) -> np.ndarray:
+        """``(p, p)``: ``sum_i r_i Hessian(r_i)``, from the curvature of the inverse and of the two products."""
+        model = self.model(parameters)
+        # The cost changes by tr(slope_s dX) with the matrix X = A + k^2 L of shell s.
+        slope = self.n_modes[:, None, None] ** 2 * (model @ (self.W - model) @ model)
+        pair = np.einsum("seab,sfba->sef", slope[:, None] @ self.basis, model[:, None] @ self.basis)
+        inverse = -np.einsum("gs,hs,sef->gehf", self.powers, self.powers, pair + pair.transpose(0, 2, 1))
+        chain = self.chain(parameters)
+        out = (chain.T @ inverse.reshape(chain.shape) @ chain).reshape(2, self.q, 2, self.q)
+        for g, by_matrix in enumerate(np.einsum("gs,sab->gab", self.powers, slope)):
+            out[g, :, g, :] += 2.0 * np.einsum("eab,fab->ef", by_matrix @ self.unit, self.unit)
+        return out.reshape(chain.shape)
+
+    def residual(self, parameters) -> np.ndarray:
+        """The misfit and ``p`` zeros."""
+        return np.concatenate([self.misfit(parameters), np.zeros(2 * self.q)])
+
+    def jacobian(self, parameters) -> np.ndarray:
+        """The derivative of the misfit by the parameters, and the ``p`` rows of the class docstring."""
+        values, vectors = np.linalg.eigh(self.second_order(parameters))
+        return np.concatenate([self.matrix_jacobian(parameters) @ self.chain(parameters),
+                               np.sqrt(np.maximum(values, 0.0))[:, None] * vectors.T])
+
+    def starts(self) -> list[np.ndarray]:
+        """The lowest shell with ``L = 1/4``, and the straight line of ``W^-1`` in ``k^2``; a failed one is left out."""
+        m = self.W.shape[1]
+        out = []
+        try:
+            out.append(self.parameters(np.linalg.inv(self.W[0]), 0.25 * np.eye(m)))
+        except np.linalg.LinAlgError:
+            pass
+        try:
+            inverse = np.linalg.inv(self.W)
+            floor = _START_FLOOR * np.linalg.eigvalsh(inverse).max()
+            slope, intercept = np.polyfit(self.powers[1], inverse.reshape(-1, m * m), 1).reshape(2, m, m)
+            out.append(self.parameters(_raise_eigenvalues(intercept, floor),
+                                       _raise_eigenvalues(slope, floor / self.powers[1, -1])))
+        except np.linalg.LinAlgError:
+            pass
+        return out
+
+    def solve(self):
+        """The ``scipy`` result of the lower cost over the starts; ``None`` without a start."""
+        with np.errstate(all="ignore"):  # a trial step may overflow, and is then refused
+            results = [least_squares(self.residual, start, jac=self.jacobian, method="trf", x_scale="jac",
+                                     ftol=1e-13, xtol=1e-13, gtol=1e-13) for start in self.starts()]
+        return min(results, key=lambda result: result.cost, default=None)
+
+
+def _raise_eigenvalues(matrix, floor: float) -> np.ndarray:
+    values, vectors = np.linalg.eigh(matrix)
+    return (vectors * np.maximum(values, floor)) @ vectors.T
+
+
+def _symmetric(matrices) -> bool:
+    size = np.sqrt(np.abs(np.diagonal(matrices, axis1=-2, axis2=-1)))
+    bound = _SYMMETRY_RTOL * size[..., :, None] * size[..., None, :]
+    return bool(np.all(np.abs(matrices - np.swapaxes(matrices, -1, -2)) <= bound))
+
+
+def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFit:
+    """``S_cc(0)`` of one curve by the constrained fit of the module docstring, over the shells ``0 < k < k_max``.
+
+    ``k`` ``(s,)`` ascending, ``S_cc`` ``(s, m, m)`` and ``n_modes`` ``(s,)`` per shell, ``ideal`` ``(m, m)`` the
+    ``S_id`` of :func:`concentration_structure_factor`. The errors are those of a least-squares fit whose weights
+    are known up to one factor, propagated linearly from A and L. The fit needs at least three shells; one that
+    fails is returned with ``converged`` False.
+    """
+    k, S, number, ideal = (np.asarray(value, dtype=np.float64) for value in (k, S_cc, n_modes, ideal))
+    if not isinstance(k_max, Real) or not math.isfinite(k_max) or not k_max > 0.0:
+        raise ValueError(f"k_max={k_max!r} is not a finite positive wavenumber")
+    if k.ndim != 1 or not np.all(np.isfinite(k)) or np.any(k < 0.0) or np.any(np.diff(k) <= 0.0):
+        raise ValueError(f"k={k.tolist()} is not a list of finite wavenumbers in strictly ascending order")
+    if S.ndim != 3 or S.shape[0] != k.size or S.shape[1] != S.shape[2]:
+        raise ValueError(f"S_cc has shape {S.shape}, which is not (s, m, m) with the {k.size} shells of k")
+    if number.shape != k.shape:
+        raise ValueError(f"n_modes has shape {number.shape} against {k.size} shells")
+    if not np.all(np.isfinite(number) & (number > 0.0)):
+        raise ValueError(f"n_modes={number.tolist()} are not all positive mode numbers")
+    m = S.shape[1]
+    if ideal.shape != (m, m):
+        raise ValueError(f"ideal has shape {ideal.shape} against the {(m, m)} of S_cc")
+    if not np.all(np.isfinite(ideal)) or not _symmetric(ideal):
+        raise ValueError(f"ideal={ideal.tolist()} is not a finite symmetric matrix")
+    values, vectors = np.linalg.eigh(ideal)
+    if not values[0] > m * np.finfo(np.float64).eps * values[-1]:
+        raise ValueError(f"ideal={ideal.tolist()} is not positive definite: its eigenvalues are {values.tolist()}")
+    used = (k > 0.0) & (k < k_max)
+    k, S, number = k[used], S[used], number[used]
+    if not np.all(np.isfinite(S)):
+        shell = int(np.argwhere(~np.isfinite(S))[0, 0])
+        raise ValueError(f"S_cc is not finite at k={k[shell]:.6g}: {S[shell].tolist()}")
+    if not _symmetric(S):
+        shell = next(index for index, matrix in enumerate(S) if not _symmetric(matrix))
+        raise ValueError(f"S_cc is not symmetric at k={k[shell]:.6g}: {S[shell].tolist()}")
+
+    def failed(reason: str) -> ConcentrationFit:
+        blank = np.full((m, m), np.nan)
+        return ConcentrationFit(S_cc0=blank, A=blank, L=blank, sigma=blank, gamma=blank[0], n_shells=k.size,
+                                converged=False, reason=reason)
+
+    if k.size < 3:
+        return failed(f"{k.size} shells lie below k_max={k_max:.6g}, fewer than the three the fit needs")
+    root = (vectors * np.sqrt(values)) @ vectors.T
+    whiten = (vectors / np.sqrt(values)) @ vectors.T
+    problem = _FactoredLeastSquares(k, whiten @ S @ whiten, number)
+    solution = problem.solve()
+    if solution is None:
+        return failed("no start could be built: S_cc is singular, or not positive definite, at a shell")
+    if solution.status <= 0:
+        return failed(f"the solver stopped before it converged, status {solution.status}: {solution.message}")
+
+    C, D = problem.factors(solution.x)
+    gamma = np.linalg.svd(C, compute_uv=False)[::-1] ** 2  # the eigenvalues of C C^T, never negative
+    if not gamma[0] > 0.0:
+        return failed("A is singular at the minimum: S_cc(0) is infinite")
+    with np.errstate(all="ignore"):
+        half = np.linalg.solve(C, root)
+        S_cc0 = half.T @ half
+        # d S_cc0 = -side dA side^T for a change of the whitened A, whose covariance is chi2 (J^T J)^-1.
+        side = np.linalg.solve(C.T, half).T
+        by_element = side @ problem.basis @ side.T
+        jacobian = problem.matrix_jacobian(solution.x)
+        length = np.linalg.norm(jacobian, axis=0)
+        try:
+            spread = np.linalg.inv(np.linalg.qr(jacobian / length, mode="r")) / length[:, None]
+        except np.linalg.LinAlgError:
+            return failed("the shells do not determine A and L: the errors of the fit are infinite")
+        chi2 = 2.0 * solution.cost / (jacobian.shape[0] - jacobian.shape[1])
+        sigma = np.sqrt(chi2 * np.sum(np.einsum("eab,ep->abp", by_element, spread[:problem.q]) ** 2, axis=2))
+    A, L = whiten @ C @ C.T @ whiten, whiten @ D @ D.T @ whiten
+    if not all(np.all(np.isfinite(array)) for array in (S_cc0, A, L, sigma, gamma)):
+        return failed(f"S_cc(0) or its error is not finite: the smallest gamma is {gamma[0]:.3g}")
+    return ConcentrationFit(S_cc0=S_cc0, A=A, L=L, sigma=sigma, gamma=gamma, n_shells=k.size, converged=True, reason="")
