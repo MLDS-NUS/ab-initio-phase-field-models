@@ -39,6 +39,10 @@ _SYMMETRY_RTOL = 1e-6
 #: Smallest eigenvalue a straight-line start may have, relative to the largest eigenvalue of ``S_cc(k)^-1``.
 _START_FLOOR = 1e-3
 
+#: Evaluations allowed per start. An ordinary fit takes tens and a rare one thousands, of mixed states too, so the
+#: solver's own limit (100 per parameter) would refuse good fits. This one only ends a solver that is stuck.
+_MAX_EVALUATIONS = 20000
+
 
 @dataclass(frozen=True, kw_only=True)
 class AnchorProcedure:
@@ -233,8 +237,14 @@ def concentration_structure_factor(sf: ShellStructureFactor, counts) -> tuple[np
 class ConcentrationFit:
     """``S_cc(k) = [A + k^2 L]^-1`` fitted to one curve: ``S_cc0 = A^-1`` and ``gamma`` ``(m,)``, ascending.
 
-    ``sigma`` is the standard error of each element of ``S_cc0`` and ``n_shells`` the number of shells fitted.
-    When ``converged`` is False every array is NaN and ``reason`` says why; otherwise ``reason`` is empty.
+    ``n_shells`` is the number of shells fitted. When ``converged`` is False every array is NaN and ``reason``
+    says why; otherwise ``reason`` is empty.
+
+    ``sigma`` is the standard error of each element of ``S_cc0`` that a weighted least-squares fit reports. It
+    assumes that the noise of a shell goes as ``1 / n_s``, with one factor for all shells taken from the misfit.
+    A sampled covariance has noise of about ``S_cc(k) / sqrt(n_s)`` instead, largest where S_cc rises. So
+    ``sigma`` is below the scatter between independent runs, most near the instability: about half of it or
+    less at ``gamma = 0.03``. It measures the fit and is not a weight for a training.
     """
 
     S_cc0: np.ndarray
@@ -357,7 +367,8 @@ class _FactoredLeastSquares:
         """The ``scipy`` result of the lower cost over the starts; ``None`` without a start."""
         with np.errstate(all="ignore"):  # a trial step may overflow, and is then refused
             results = [least_squares(self.residual, start, jac=self.jacobian, method="trf", x_scale="jac",
-                                     ftol=1e-13, xtol=1e-13, gtol=1e-13) for start in self.starts()]
+                                     ftol=1e-13, xtol=1e-13, gtol=1e-13, max_nfev=_MAX_EVALUATIONS)
+                       for start in self.starts()]
         return min(results, key=lambda result: result.cost, default=None)
 
 
@@ -376,8 +387,8 @@ def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFi
     """``S_cc(0)`` of one curve by the constrained fit of the module docstring, over the shells ``0 < k < k_max``.
 
     ``k`` ``(s,)`` ascending, ``S_cc`` ``(s, m, m)`` and ``n_modes`` ``(s,)`` per shell, ``ideal`` ``(m, m)`` the
-    ``S_id`` of :func:`concentration_structure_factor`. The errors are those of a least-squares fit whose weights
-    are known up to one factor, propagated linearly from A and L. The fit needs at least three shells; one that
+    ``S_id`` of :func:`concentration_structure_factor`. The errors are propagated linearly from A and L
+    (:class:`ConcentrationFit` says what they assume). The fit needs at least three shells; one that
     fails is returned with ``converged`` False.
     """
     k, S, number, ideal = (np.asarray(value, dtype=np.float64) for value in (k, S_cc, n_modes, ideal))
@@ -409,8 +420,8 @@ def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFi
         raise ValueError(f"S_cc is not symmetric at k={k[shell]:.6g}: {S[shell].tolist()}")
 
     def failed(reason: str) -> ConcentrationFit:
-        blank = np.full((m, m), np.nan)
-        return ConcentrationFit(S_cc0=blank, A=blank, L=blank, sigma=blank, gamma=blank[0], n_shells=k.size,
+        S_cc0, A, L, sigma = (np.full((m, m), np.nan) for _ in range(4))
+        return ConcentrationFit(S_cc0=S_cc0, A=A, L=L, sigma=sigma, gamma=np.full(m, np.nan), n_shells=k.size,
                                 converged=False, reason=reason)
 
     if k.size < 3:
@@ -421,11 +432,11 @@ def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFi
     solution = problem.solve()
     if solution is None:
         return failed("no start could be built: S_cc is singular, or not positive definite, at a shell")
-    if solution.status <= 0:
-        return failed(f"the solver stopped before it converged, status {solution.status}: {solution.message}")
-
     C, D = problem.factors(solution.x)
     gamma = np.linalg.svd(C, compute_uv=False)[::-1] ** 2  # the eigenvalues of C C^T, never negative
+    if solution.status <= 0:
+        return failed(f"the solver stopped before it converged, at the smallest gamma {gamma[0]:.3g}, "
+                      f"status {solution.status}: {solution.message}")
     if not gamma[0] > 0.0:
         return failed("A is singular at the minimum: S_cc(0) is infinite")
     with np.errstate(all="ignore"):

@@ -147,6 +147,36 @@ def test_gamma_does_not_depend_on_the_order_of_the_species(counts):
     np.testing.assert_allclose(gammas, np.broadcast_to(gammas[0], np.shape(gammas)), rtol=1e-6)
 
 
+@pytest.mark.parametrize("m", [2, 3])
+def test_sigma_is_the_linear_error_of_every_element(m):
+    rng = np.random.default_rng(20 + m)
+    k, n_modes = _shells(12)
+    ideal = _positive(rng, m, 0.05, 0.3)
+    S = _sampled(rng, _model(k, _positive(rng, m, 5.0, 30.0), _positive(rng, m, 20.0, 100.0)), n_modes)
+    fit = _fit(k, S, n_modes, ideal=ideal)
+    assert fit.converged
+    rows, cols = np.tril_indices(m)
+    whiten = np.linalg.inv(_root(ideal))
+
+    def matrices(elements):
+        out = np.zeros((2, m, m))
+        out[:, rows, cols] = out[:, cols, rows] = elements.reshape(2, -1)
+        return out
+
+    def residual(elements):
+        return (n_modes[:, None, None] * (whiten @ (S - _model(k, *matrices(elements))) @ whiten)).ravel()
+
+    def limit(elements):
+        return np.linalg.inv(matrices(elements)[0]).ravel()
+
+    best = np.concatenate([fit.A[rows, cols], fit.L[rows, cols]])
+    steps = 1e-4 * np.eye(best.size)
+    by_residual, by_limit = (np.array([(f(best + h) - f(best - h)) / 2e-4 for h in steps]).T for f in (residual, limit))
+    chi2 = np.sum(residual(best) ** 2) / (k.size * rows.size - best.size)
+    covariance = by_limit @ (chi2 * np.linalg.inv(by_residual.T @ by_residual)) @ by_limit.T
+    np.testing.assert_allclose(fit.sigma, np.sqrt(np.diag(covariance)).reshape(m, m), rtol=1e-6)
+
+
 def test_an_absent_species_gives_the_two_species_fit():
     rng = np.random.default_rng(7)
     k, n_modes = _shells(12)
@@ -267,7 +297,9 @@ def test_too_few_shells_say_so(m):
     S = np.broadcast_to(np.eye(m), (6, m, m))
     fit = _fit(k, S, n_modes, ideal=np.eye(m), k_max=float(k[2]))
     _assert_failed(fit, m, 2)
-    assert "2" in fit.reason
+    assert fit.reason.startswith("2 shells ")
+    arrays = [fit.S_cc0, fit.A, fit.L, fit.sigma, fit.gamma]
+    assert not any(np.shares_memory(one, other) for one, other in itertools.combinations(arrays, 2))
 
 
 def test_a_solver_that_stops_early_says_so(monkeypatch):
@@ -278,9 +310,22 @@ def test_a_solver_that_stops_early_says_so(monkeypatch):
         result.status = 0
         return result
 
-    monkeypatch.setattr(structure_factor, "least_squares", stopped)
     k, S, n_modes = _curve(2)
-    _assert_failed(_fit(k, S, n_modes), 1, 15)
+    gamma = _fit(k, S, n_modes).gamma[0]
+    monkeypatch.setattr(structure_factor, "least_squares", stopped)
+    fit = _fit(k, S, n_modes)
+    _assert_failed(fit, 1, 15)
+    assert f"smallest gamma {gamma:.3g}" in fit.reason
+
+
+def test_a_slow_fit_of_a_mixed_state_is_finished():
+    """A curve that takes over a thousand evaluations, more than the solver allows if it is not told."""
+    rng = np.random.default_rng(4544)
+    k, n_modes = _shells(4)
+    S = _sampled(rng, _model(k, _positive(rng, 2, 0.2, 3.0), _positive(rng, 2, 1.0, 30.0)), n_modes)
+    fit = _fit(k, S, n_modes, ideal=np.eye(2))
+    assert fit.converged, fit.reason
+    np.testing.assert_allclose(fit.gamma, [0.439573, 2.752553], rtol=1e-5)
 
 
 def test_a_curve_without_a_start_says_so():
@@ -303,20 +348,20 @@ def test_bad_input_is_refused():
 
     holed = S.copy()
     holed[5] = np.nan
-    refused("S_cc", S_cc=holed)
-    refused("n_modes", n_modes=np.where(np.arange(k.size) == 3, 0, n_modes))
-    refused("n_modes", n_modes=np.where(np.arange(k.size) == 3, np.nan, n_modes))
-    refused("ideal", ideal=np.array([[0.0]]))
-    refused("ideal", ideal=np.array([[np.nan]]))
-    refused("ideal", ideal=np.array([[-0.21]]))
-    refused("ideal", ideal=np.eye(2))
-    refused("n_modes", n_modes=n_modes[:-1])
-    refused("S_cc", S_cc=S[:-1])
-    refused("S_cc", S_cc=S[:, 0, 0])
-    refused("k_max", k_max=np.nan)
-    refused("k_max", k_max=np.inf)
-    refused("k", k=np.where(np.arange(k.size) == 3, np.nan, k))
-    refused("k", k=k[::-1])
+    refused("^S_cc ", S_cc=holed)
+    refused("^n_modes", n_modes=np.where(np.arange(k.size) == 3, 0, n_modes))
+    refused("^n_modes", n_modes=np.where(np.arange(k.size) == 3, np.nan, n_modes))
+    refused("^ideal", ideal=np.array([[0.0]]))
+    refused("^ideal", ideal=np.array([[np.nan]]))
+    refused("^ideal", ideal=np.array([[-0.21]]))
+    refused("^ideal", ideal=np.eye(2))
+    refused("^n_modes", n_modes=n_modes[:-1])
+    refused("^S_cc ", S_cc=S[:-1])
+    refused("^S_cc ", S_cc=S[:, 0, 0])
+    refused("^k_max=", k_max=np.nan)
+    refused("^k_max=", k_max=np.inf)
+    refused("^k=", k=np.where(np.arange(k.size) == 3, np.nan, k))
+    refused("^k=", k=k[::-1])
 
     lopsided = np.broadcast_to(np.array([[1.0, 0.3], [0.1, 1.0]]), (k.size, 2, 2))
     refused("symmetric", S_cc=lopsided, ideal=np.eye(2))
