@@ -2,7 +2,7 @@
 
 An anchor is a number measured in molecular dynamics (MD) at one state (composition, temperature,
 pressure) that the training holds the model to. `aipf.pipeline.structure_factor` measures the anchors of
-a uniform mixture of two or more species and writes two tables, one row per state:
+a uniform mixture of two or more species and collects them in two tables, one row per state:
 
 - the **mobility table**: the mobility matrix at zero wavenumber, for the loss term `L_M`;
 - the **structure table**: the structure factor `S_ab(k)`, for `L_S`, and its concentration part at zero
@@ -10,6 +10,14 @@ a uniform mixture of two or more species and writes two tables, one row per stat
 
 The training reads them with `AnchorTables.load` ([training.md](training.md#anchor-tables)). The method
 is fixed. A system chooses the numbers of one `AnchorProcedure`, never the method.
+
+> **Look at `S_cc(k)` before you trust a new system.** The method holds only if `S_cc(k)` is largest at `k = 0`
+> and falls with `k` over the shells below `structure_k_max`. A mixture that prefers unlike neighbours can have an
+> `S_cc(k)` that rises from `k = 0`. The fit cannot follow such a curve and gives no error: it returns `L = 0` and
+> a flat average, with `S_cc(0)` too high and `gamma` too low. So **`L` at zero together with a rising curve means
+> that `S_cc(0)` is not measured.** `L` is the column `Scc0_L`; for three or more species, look for an eigenvalue
+> at zero. The solver ends at a very small number, not at an exact zero. `L` at zero alone is no fault: an ideal
+> mixture has a flat curve, and about half of its noisy fits give it.
 
 ## The procedure
 
@@ -35,18 +43,24 @@ atoms of species `a`, at the wavevectors `k = 2 pi n / L` of the box ([data.md](
    S_{id} = Z\, \mathrm{diag}(x)\, Z^T .
    $$
 
-   `x` are the mole fractions and `S_id` is the value for an ideal mixture. `Z` has one row for each present
-   species but the last: 1 at species `i`, minus `x_i` at every present species. Two species have
-   `Z = (x_1, -x_0)`, so `S_cc` is one number and `S_id = x (1 - x)`. With more species, `S_cc` is an `(m, m)`
-   matrix, `m` one less than the number of species present.
+   `x` are the mole fractions and `S_id` is the value for an ideal mixture. `m` is one less than the number of
+   species present, and `Z` has one row for each of the first `m` present species `i`:
+
+   $$
+   Z_{ij} = \delta_{ij} - x_i \ \mathrm{for\ a\ present}\ j, \qquad Z_{ij} = 0 \ \mathrm{for\ an\ absent}\ j .
+   $$
+
+   Two species have `Z = (x_1, -x_0)`, so `S_cc` is one number and `S_id = x (1 - x)`. With more species, `S_cc`
+   is an `(m, m)` matrix.
 4. **Fit to zero wavenumber.** Over the shells `0 < k < structure_k_max` (the limit itself is left out), fit
 
    $$
    S_{cc}(k) = \left[ A + k^2 L \right]^{-1}, \qquad S_{cc}(0) = A^{-1},
    $$
 
-   with `A` positive definite and `L` positive semi-definite. The fit is least squares in `S_cc`, not in
-   its inverse. The residual of a shell with `n_s` modes is
+   with `A` positive definite (all its eigenvalues are above zero) and `L` positive semi-definite (its
+   eigenvalues are zero or above). The fit is least squares in `S_cc`, not in its inverse. The residual of a
+   shell with `n_s` modes is
 
    $$
    n_s\, R \left( S_{cc}(k) - \left[ A + k^2 L \right]^{-1} \right) R, \qquad R = S_{id}^{-1/2},
@@ -71,14 +85,18 @@ atoms of species `a`, at the wavevectors `k = 2 pi n / L` of the box ([data.md](
    {2\, k_B T\, k^2\, V\, dt}, \qquad \delta\rho = \rho(t + dt) - \rho(t) .
    $$
 
+   `k_B T` is the thermal energy: the Boltzmann constant times the temperature, in the energy unit of the model.
    In each shell a straight line in `dt`, over the `lags` with `dt >= min_lag`, gives the value at `dt = 0`.
    A straight line in `k^2` through these values, over the shells `k <= extrapolation_k_max`, gives the value
-   at `k = 0`: `M_zero_wavenumber`. (The shells of this step are bins as wide as the smallest wavenumber.)
+   at `k = 0`: `M_zero_wavenumber`. Both lines are plain least squares: every lag has the same weight, and so has
+   every shell. (The shells of this step are bins as wide as the smallest wavenumber.)
 7. **Class of a state.** A state is mixed if at least the fraction `agreement` of its runs is mixed and none is
    unstable. It is unstable if at least that fraction is unstable and none is mixed. Else it is unsure.
 8. **One row per state.** `S_ab(k)` is averaged over all runs of the state with equal weight, and steps 3 and 4
    are done once on the average: this gives the `S_cc(0)` of the table. `M_zero_wavenumber` is averaged over the
-   same runs. Only the rows of mixed states anchor a training.
+   same runs. Only the rows of mixed states can anchor a training. Being mixed is necessary, not sufficient: the
+   loader also drops every row at or below the temperature that `anchor_rules.T_min_by_pressure` gives for the
+   pressure.
 
 **Why the residual is scaled by `R`.** The matrix `S_cc` leaves out the last species, so its elements depend
 on the order in which the species are named. The scaling removes this: another order only rotates (or
@@ -105,8 +123,10 @@ system. The tables do not store it, so record it beside them.
 | `extrapolation_k_max` | the line in `k^2` reads the shells up to it | 1/length | 6 | 1.5 1/Angstrom |
 | `agreement` | fraction of the runs that must have the class of the state | none | 7 | 0.8 |
 
-The last column is an example for liquid metals, not a default. Two checks before you use your numbers:
+The last column is an example for liquid metals, not a default. Checks before you use your numbers:
 
+- **The time between frames.** `lags` are in frames: the example values belong to a frame interval of 0.02 ps.
+  All runs measured with one `AnchorProcedure` need the same frame interval.
 - **Shells below `structure_k_max`.** The fit needs at least three and should have ten or more. A noisy curve
   with about four shells can have two minima, and `gamma` then depends on where the solver starts. A larger
   box has more shells.
@@ -157,7 +177,8 @@ np.savez("S_table.npz", **s_table)
 pprint.pprint(anchor_columns(species, x_channel=1), sort_dicts=False)
 ```
 
-The last line prints the `columns` block to declare in `defaults["training"]["tables"]`:
+`anchor_tables` returns two dictionaries of arrays; `np.savez` writes them to files. The last line prints the
+`columns` block to declare in `defaults["training"]["tables"]`:
 
 ```python
 {'phase': {'mobility': 'single_phase', 'structure': 'anchor_eligible'},
@@ -172,15 +193,22 @@ The last line prints the `columns` block to declare in `defaults["training"]["ta
  'bulk_ok': None}
 ```
 
+Declare `row_weight` as `None` in the same `tables` block. [training.md](training.md#anchor-tables) lists its
+other keys.
+
+- **Order of the species.** `counts`, the channels of the amplitudes, the mobilities and `species` must all have the
+  same order. A swap of two species that are both present cannot be detected.
 - **From an archive.** `record = ModesRecord.load(directory)` reads a run that `aipf modes` wrote. Its amplitudes are
   `(frames, modes, species)`, so pass `record.amplitudes.transpose(0, 2, 1)`, with `record.boxes` and
   `record.labels`. `record.dt_frame` is the time between frames, and `recorded_reference(directory)` the
   reference rule. Both names are in `aipf.pipeline.modes`. The archive must hold one channel per species
-  (`mode_fields` `"per_type"`).
+  (`mode_fields` `"per_type"`), and its `k_cut` must reach the largest of `structure_k_max`,
+  `extrapolation_k_max` and the training's `defaults["k_fit_stat"]`.
 - **`x_channel`.** Two species must pass the system's own `table_keys["x_channel"]`, 0 or 1: it says which species
   the composition column belongs to. Three or more species must not pass it; their block names one fraction per
   species and the column `active`.
-- **`band`.** `run_mobility` requires it, but only its other result `M_window` uses it. No table here does.
+- **`band`.** `run_mobility` requires it and raises an error if no shell lies in it, but only its other result
+  `M_window` uses it. No table here does.
 - **Pressure.** One pair of tables holds the states of one pressure, and no column names it. Write one pair per
   pressure.
 - **Another function has a similar name.** `anchor_table` in `aipf.pipeline.anchors` collects the mobility of a
@@ -188,42 +216,50 @@ The last line prints the `columns` block to declare in `defaults["training"]["ta
 
 ## What is refused or reported
 
-- **A failed fit** is never silent. The run counts as unsure, a warning is logged, `StateAnchor.failed_runs` holds
-  its index and the reason, and the column `n_failed_fits` counts such runs. If the fit of the average fails, the
-  row keeps `NaN` in `Scc0`, `Scc0_converged` is false, and a warning names the row. If that state is mixed, the
-  row still anchors `L_M` and `L_S`, but not `L_bulk`.
+- **A failed fit** is never silent. For a run, a warning is logged, `StateAnchor.failed_runs` holds its index and the
+  reason, and the column `n_failed_fits` counts it. If the fit of the average fails, `Scc0`, `Scc0_sigma`, `Scc0_L`
+  and `gamma` of the row are `NaN`, `Scc0_converged` is false, and a warning names the row. If that state is mixed,
+  the row still anchors `L_M` and `L_S`, but not `L_bulk`.
+- **Impossible input** is refused, with the first bad entry in the message: mode labels that are not whole numbers
+  (wavevectors, for example), a covariance that no amplitudes can have, a zero count for a species whose `S_ab(k)`
+  is not zero, and an `S_cc(k)` below `structure_k_max` with a negative eigenvalue.
+- **A mobility with a negative eigenvalue** is reported, not refused. If the average over the runs has one on the
+  species present, a warning gives the temperature and the eigenvalue, and the row keeps the matrix.
 - **Runs with different shells.** The average uses the leading shells that all runs have. It is refused if a
   shell has different numbers of modes in two runs, or wavenumbers more than 1 % apart (`POOL_K_RTOL`).
 - **Unequal box edges.** Modes are one shell only if their `|k|` agree to a relative `1e-6` (`SHELL_RTOL`). If the
   edges of a cubic box differ by more, its shells split into smaller ones, and the runs of a state may then be
   refused as above. Keep the three edges equal in the MD, or choose the labels of all runs on one stated
-  [reference cell](data.md#the-reference-cell).
+  [reference cell](data.md#the-reference-cell). The stated cell must have equal edges too, or the shells split.
 - **A state with one species** has no concentration part and is refused.
 - **Shells beyond `structure_k_max`** are not an error. Pass all of them: they do not enter `S_cc(0)`, but the
   table keeps them, and `L_S` reads the shells up to its own limit, `defaults["k_fit_stat"]`.
 
 ## The columns
 
-`n` is the number of species in the tables.
+`n` is the number of species in the tables. Length, time and energy are in the units of your input: the box edges,
+`frame_interval` and `thermal_energy`. A dash means that the column has no unit.
 
-| table | column | shape | meaning |
-|---|---|---|---|
-| both | `T_K` | `(rows,)` | temperature |
-| both | `x_<species>`, `rho_<species>` | `(rows,)` | mole fraction and number density, one column each per species |
-| both | `active` | `(rows, n)` bool | the species present |
-| both | `state_class` | `(rows,)` | `mixed`, `unsure` or `unstable` |
-| both | `n_runs`, `n_failed_fits` | `(rows,)` | the runs of the state, and those whose own fit failed |
-| mobility | `single_phase` | `(rows,)` bool | the state is mixed: the row anchors |
-| mobility | `M_k0` | `(rows, n, n)` | the average `M_zero_wavenumber` |
-| structure | `anchor_eligible` | `(rows,)` bool | the same flag as `single_phase` |
-| structure | `k_shells`, `n_modes` | `(rows, shells)` | wavenumber of each shell, and its number of modes in one run |
-| structure | `S_k` | `(rows, shells, n, n)` | the average `S_ab(k)`, for every shell that all runs have |
-| structure | `Scc0`, `Scc0_sigma` | `(rows,)`; `(rows, n-1, n-1)` for three or more species | `S_cc(0)` and the error of its fit |
-| structure | `gamma` | `(rows, n-1)` | `gamma` of the average, ascending |
-| structure | `Scc0_n_shells`, `Scc0_converged` | `(rows,)` | the shells fitted, and whether the fit succeeded |
+| table | column | shape | unit | meaning |
+|---|---|---|---|---|
+| both | `T_K` | `(rows,)` | kelvin | temperature |
+| both | `x_<species>` | `(rows,)` | - | mole fraction, one column per species |
+| both | `rho_<species>` | `(rows,)` | 1/length^3 | number density, one column per species |
+| both | `active` | `(rows, n)` bool | - | the species present |
+| both | `state_class` | `(rows,)` | - | `mixed`, `unsure` or `unstable` |
+| both | `n_runs`, `n_failed_fits` | `(rows,)` | - | the runs of the state, and those whose own fit failed |
+| mobility; structure | `single_phase`; `anchor_eligible` | `(rows,)` bool | - | the state is mixed: the row can anchor |
+| mobility | `M_k0` | `(rows, n, n)` | 1/(energy x length x time) | the average `M_zero_wavenumber` |
+| structure | `k_shells` | `(rows, shells)` | 1/length | wavenumber of each shell |
+| structure | `n_modes` | `(rows, shells)` | - | number of modes of each shell in one run |
+| structure | `S_k` | `(rows, shells, n, n)` | 1/length^3 | the average `S_ab(k)`, for every shell that all runs have |
+| structure | `Scc0`, `Scc0_sigma` | `(rows,)`; `(rows, n-1, n-1)` if `n > 2` | - | `S_cc(0)` and the error of its fit |
+| structure | `Scc0_L` | as `Scc0` | length^2 | the fitted `L`; at zero, look at the curve (top of this page) |
+| structure | `gamma` | `(rows, n-1)` | - | `gamma` of the average, ascending |
+| structure | `Scc0_n_shells`, `Scc0_converged` | `(rows,)` | - | the shells fitted, and whether the fit succeeded |
 
 States of every class have a row. Unused places are `NaN`: the shell columns beyond the last shell of a row, and
-`Scc0`, `Scc0_sigma` and `gamma` beyond the species present. Take care with two columns:
+`Scc0`, `Scc0_sigma`, `Scc0_L` and `gamma` beyond the species present. Take care with two columns:
 
 - **`Scc0_sigma` is the error of the fit alone**, and no training weight. It assumes that the noise of a shell
   goes as `1 / n_s`. It is smaller than the scatter between independent runs, most of all near the instability:
