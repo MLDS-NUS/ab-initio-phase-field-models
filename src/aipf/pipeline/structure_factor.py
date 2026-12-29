@@ -577,12 +577,16 @@ def _padded(arrays: Sequence[np.ndarray], shape: tuple[int, ...]) -> np.ndarray:
 def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """``(m_table, s_table)``: the arrays of the mobility and the structure table, one row per state, in order.
 
-    Save each with ``np.savez(path, **table)``; :func:`anchor_columns` declares them to
-    :meth:`aipf.train.anchors.AnchorTables.load`. ``species`` names the channels in order. States of every
-    class have a row, and the flags ``single_phase`` and ``anchor_eligible`` are true for the mixed ones. The
-    tables keep every pooled shell, NaN beyond a row's last one. ``Scc0`` and ``Scc0_sigma`` are ``(rows,)``
-    for two species and ``(rows, n - 1, n - 1)`` beyond, NaN outside the block of a row's species and
-    everywhere if the pooled fit failed: such a row, if mixed, still anchors the mobility and the shells.
+    One pair of tables holds the states of one pressure, which no column names: the training keys its files by
+    pressure. Save each with ``np.savez(path, **table)``; :func:`anchor_columns` declares them to
+    :meth:`aipf.train.anchors.AnchorTables.load`. :func:`aipf.pipeline.anchors.anchor_table` is another table:
+    of the mobility alone, one row per run, with the amplitudes of a kernel shape.
+
+    ``species`` names the channels in order. States of every class have a row, and the flags ``single_phase``
+    and ``anchor_eligible`` are true for the mixed ones. The tables keep every pooled shell, NaN beyond a row's
+    last one. ``Scc0`` and ``Scc0_sigma`` are ``(rows,)`` for two species and ``(rows, n - 1, n - 1)`` beyond,
+    NaN outside the block of a row's species and everywhere if the pooled fit failed: such a row, if mixed,
+    still anchors the mobility and the shells.
     """
     names = _species_names(species)
     states = list(states)
@@ -627,20 +631,28 @@ def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.
     return m_table, s_table
 
 
-def anchor_columns(species) -> dict:
+def anchor_columns(species, *, x_channel: int | None = None) -> dict:
     """The ``columns`` block with which :meth:`aipf.train.anchors.AnchorTables.load` reads both tables.
 
-    For two species ``composition`` is the fraction of channel 1, so the system declares
-    ``table_keys["x_channel"] = 1``; beyond, it is one fraction per channel, with the ``active`` mask.
+    ``x_channel`` is the system's own ``table_keys["x_channel"]``, 0 or 1, and required for two species: the
+    loader takes the one ``composition`` column for the fraction of that channel. Beyond two species
+    ``composition`` is one fraction per channel, with the ``active`` mask, and ``x_channel`` is refused.
     ``bulk_sigma`` is ``None``: ``Scc0_sigma`` measures the fit and is not a weight (:class:`ConcentrationFit`).
     """
     names = _species_names(species)
+    if len(names) > 2 and x_channel is not None:
+        raise ValueError(f"x_channel={x_channel!r} is given with {len(names)} species, whose composition is one "
+                         f"fraction per channel: it would have no effect")
+    if len(names) == 2 and (isinstance(x_channel, bool) or not isinstance(x_channel, Integral)
+                            or x_channel not in (0, 1)):
+        raise ValueError(f"x_channel={x_channel!r} is not 0 or 1: for two species it is the system's "
+                         f"table_keys['x_channel'], the channel whose fraction the composition column holds")
     fractions = tuple(f"x_{name}" for name in names)
     columns = {
         "phase": {"mobility": "single_phase", "structure": "anchor_eligible"},
         "temperature": "T_K",
         "densities": tuple(f"rho_{name}" for name in names),
-        "composition": fractions[1] if len(names) == 2 else fractions,
+        "composition": fractions[x_channel] if len(names) == 2 else fractions,
         "mobility": "M_k0",
         "shells": "k_shells",
         "structure": "S_k",

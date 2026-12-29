@@ -81,14 +81,13 @@ def _fit(sf, counts):
     return fit_concentration_zero(sf.k, S_cc, sf.n_modes, ideal=ideal, k_max=_procedure().structure_k_max)
 
 
-def _failing_call(monkeypatch, call: int) -> None:
-    """Let one call of the fit, counted from zero, fail as a real one does: with too few shells."""
-    calls = []
+def _fail_on(monkeypatch, sf, counts) -> None:
+    """Let the fit of the curve of ``sf`` fail as a real one does, with too few shells; every other fit is real."""
+    curve, _ = concentration_structure_factor(sf, counts)
 
     def fit(k, S_cc, n_modes, *, ideal, k_max):
-        calls.append(k_max)
         return fit_concentration_zero(k, S_cc, n_modes, ideal=ideal,
-                                      k_max=1e-3 if len(calls) == call + 1 else k_max)
+                                      k_max=1e-3 if np.array_equal(S_cc, curve) else k_max)
 
     monkeypatch.setattr(structure_factor, "fit_concentration_zero", fit)
 
@@ -175,9 +174,10 @@ def test_a_state_that_is_not_mixed_is_not_eligible():
 
 
 def test_a_run_whose_fit_failed_is_listed(monkeypatch, caplog):
-    _failing_call(monkeypatch, 2)
+    counts = (300, 200)
+    _fail_on(monkeypatch, _run(counts, 0.4), counts)
     with caplog.at_level(logging.WARNING):
-        state = _state((300, 200), (0.3,) * 6, temperature=1350.0)
+        state = _state(counts, (0.3, 0.3, 0.4, 0.3, 0.3, 0.3), temperature=1350.0)
     assert state.run_classes == ("mixed", "mixed", "unsure", "mixed", "mixed", "mixed")
     np.testing.assert_array_equal(np.isnan(state.run_gamma), np.arange(6) == 2)
     (index, reason), = state.failed_runs
@@ -197,37 +197,58 @@ def test_runs_that_all_failed_make_a_state_unsure():
     assert not state.fit.converged
 
 
-def test_unequal_numbers_of_runs_and_mobilities_are_refused():
+def _anchor(mobilities, *, temperature=1000.0):
+    """Two mixed runs of a state without species 1, with the given mobilities."""
     counts = (300, 0, 200)
-    runs = [_run(counts, 0.3), _run(counts, 0.4)]
-    good = _mobility(counts)
+    return state_anchor([_run(counts, 0.3), _run(counts, 0.4)], mobilities, counts=counts, temperature=temperature,
+                        procedure=_procedure())
 
-    def anchor(mobilities, **changed):
-        return state_anchor(runs, mobilities, **{**dict(counts=counts, temperature=1000.0,
-                                                        procedure=_procedure()), **changed})
 
-    with pytest.raises(ValueError, match="1 mobilities against 2 runs"):
-        anchor([good])
+_GOOD = _mobility((300, 0, 200))
+
+
+def _with_nan(*index) -> np.ndarray:
+    out = _GOOD.copy()
+    out[index] = math.nan
+    return out
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_unequal_numbers_of_runs_and_mobilities_are_refused(count):
+    with pytest.raises(ValueError, match=f"{count} mobilities against 2 runs"):
+        _anchor([_GOOD] * count)
+
+
+def test_a_mobility_of_another_shape_is_refused():
     with pytest.raises(ValueError, match=r"mobility 1 has shape \(2, 2\)"):
-        anchor([good, np.eye(2)])
-    broken = good.copy()
-    broken[0, 2] = math.nan
+        _anchor([_GOOD, np.eye(2)])
+
+
+def test_a_mobility_that_is_not_finite_on_the_species_present_is_refused():
     with pytest.raises(ValueError, match="mobility 1 is not finite"):
-        anchor([good, broken])
-    absent = good.copy()
-    absent[1] = absent[:, 1] = math.nan                          # nothing is measured on an absent species
-    assert np.isfinite(anchor([good, absent]).M_zero_wavenumber[np.ix_([0, 2], [0, 2])]).all()
-    for temperature in (0.0, -1.0, math.nan, math.inf, "1000"):
-        with pytest.raises(ValueError, match="temperature"):
-            anchor([good, good], temperature=temperature)
+        _anchor([_GOOD, _with_nan(0, 2)])
+
+
+def test_a_mobility_may_be_missing_on_an_absent_species():
+    measured = _anchor([_GOOD, _with_nan(1)]).M_zero_wavenumber
+    np.testing.assert_allclose(measured[np.ix_([0, 2], [0, 2])], _GOOD[np.ix_([0, 2], [0, 2])], rtol=1e-14)
+
+
+@pytest.mark.parametrize("temperature", [0.0, -1.0, math.nan, math.inf, "1000"])
+def test_a_temperature_that_is_not_positive_and_finite_is_refused(temperature):
+    with pytest.raises(ValueError, match="temperature"):
+        _anchor([_GOOD, _GOOD], temperature=temperature)
+
+
+def test_a_state_without_runs_is_refused():
     with pytest.raises(ValueError, match="empty"):
-        state_anchor([], [], counts=counts, temperature=1000.0, procedure=_procedure())
+        state_anchor([], [], counts=(300, 200), temperature=1000.0, procedure=_procedure())
 
 
 # ---------------------------------------------------------------------------
 # the tables
 # ---------------------------------------------------------------------------
-def _load(root, states, species) -> AnchorTables:
+def _load(root, states, species, *, x_channel=None) -> AnchorTables:
     """The tables of ``states``, saved and read back as a training does, with one equation-of-state row."""
     m_table, s_table = anchor_tables(states, species)
     np.savez(root / "m_table.npz", **m_table)
@@ -240,15 +261,15 @@ def _load(root, states, species) -> AnchorTables:
     system = System(
         name="demo", n_species=len(species), species=tuple(species), masses={name: 1.0 for name in species},
         atom_types={name: index + 1 for index, name in enumerate(species)},
-        table_keys={"rho": tuple(f"rho_{name}" for name in species), "x": fractions[1],
-                    **({"x_channel": 1} if two else {})},
+        table_keys={"rho": tuple(f"rho_{name}" for name in species), "x": fractions[x_channel or 0],
+                    **({"x_channel": x_channel} if two else {})},
         paths=Paths(system="demo", raw_default=str(root)), anchor_rules=AnchorRules({}),
         constants={"kB": _KB}, defaults={"k_fit_stat": _K_FIT_STAT})
     return AnchorTables.load(
         system, key="pressure", m_table={0.0: str(root / "m_table.npz")},
         s_table={0.0: str(root / "s_table.npz")}, eos_csvs={0.0: str(root / "eos.csv")}, pressure_unit=1.0,
-        columns=anchor_columns(species),
-        eos_columns={**({"x_column": fractions[1]} if two else {"x_columns": tuple(fractions)}),
+        columns=anchor_columns(species, x_channel=x_channel),
+        eos_columns={**({"x_column": fractions[x_channel]} if two else {"x_columns": tuple(fractions)}),
                      "T_column": "T", "n_columns": ("n",), "status_column": "status", "status_ok": "ok"},
         row_weight=None, pressure_floor=None, w0={"route": "evaluator"})
 
@@ -284,11 +305,12 @@ def test_the_two_tables_carry_the_same_flag():
         np.testing.assert_array_equal(table["n_failed_fits"], [0] * 5)
 
 
-def test_two_species_tables_load(tmp_path):
+@pytest.mark.parametrize("x_channel", [0, 1])
+def test_two_species_tables_load(tmp_path, x_channel):
     states = [_state((300, 200), (0.3, 0.5), temperature=1000.0, n_shells=10),
               _state((250, 250), (0.02,), temperature=700.0),
               _state((100, 400), (0.7,), temperature=1500.0, volume=900.0)]
-    loaded = _load(tmp_path, states, ("A", "B"))
+    loaded = _load(tmp_path, states, ("A", "B"), x_channel=x_channel)
     kept = [states[0], states[2]]
     assert loaded.rows() == {"anchor_M": 2, "anchor_S": 2, "anchor_bulk": 2, "anchor_P": 1}
     for rho in (loaded.mobility_rho, loaded.shell_rho, loaded.bulk_rho):
@@ -300,13 +322,39 @@ def test_two_species_tables_load(tmp_path):
         _assert_shells(loaded, row, state)
     _close(loaded.bulk_target, [state.fit.S_cc0[0, 0] for state in kept])
     _close(loaded.bulk_target[1:], [0.2 * 0.8 / 0.7])
-    _close(loaded.bulk_zvec, [[0.4, -0.6], [0.8, -0.2]])
+    _close(loaded.bulk_zvec, [[0.4, -0.6], [0.8, -0.2]])          # (x_1, -x_0), whichever channel the column labels
 
 
-def test_three_species_tables_load(tmp_path):
+def _assert_vector_rows(loaded, kept) -> None:
+    """The loaded rows of three or more species are the states ``kept``, each on its present species."""
+    n = kept[0].counts.size
+    assert loaded.rows() == {"anchor_M": len(kept), "anchor_S": len(kept), "anchor_bulk": len(kept), "anchor_P": 1}
+    for active in (loaded.mobility_active, loaded.shell_active, loaded.bulk_active):
+        np.testing.assert_array_equal(active.numpy(), [state.counts > 0 for state in kept])
+    for rho in (loaded.mobility_rho, loaded.shell_rho, loaded.bulk_rho):
+        _close(rho, [state.counts / 1000.0 for state in kept])
+    for T in (loaded.mobility_T, loaded.shell_T, loaded.bulk_T):
+        _close(T, [state.temperature for state in kept])
+    _close(loaded.mobility_target, [state.M_zero_wavenumber for state in kept])
+    for row, state in enumerate(kept):
+        _assert_shells(loaded, row, state)
+        x = state.counts / state.counts.sum()
+        independent = np.flatnonzero(x)[:-1]
+        m = independent.size
+        np.testing.assert_array_equal(loaded.bulk_zmask[row].numpy(), np.arange(n - 1) < m)
+        weights = np.zeros((n, n - 1))
+        weights[:, :m] = np.eye(n)[:, independent] - np.outer(x > 0, x[independent])
+        _close(loaded.bulk_zvec[row], weights)
+        target = np.eye(n - 1)
+        target[:m, :m] = state.fit.S_cc0
+        _close(loaded.bulk_target[row], target)
+
+
+@pytest.mark.parametrize("absent", [0, 1, 2])
+def test_three_species_tables_load(tmp_path, absent):
     states = [_state((200, 100, 200), (0.3, 0.4), temperature=1000.0, n_shells=7),
               _state((200, 200, 100), (0.02,), temperature=700.0, n_shells=9),
-              _state((0, 150, 350), (0.5, 0.6), temperature=1500.0, n_shells=10)]
+              _state(tuple(np.insert([150, 350], absent, 0)), (0.5, 0.6), temperature=1500.0, n_shells=10)]
     _, s_table = anchor_tables(states, ("A", "B", "C"))
     np.testing.assert_array_equal(np.isfinite(s_table["k_shells"]).sum(axis=1), [7, 9, 10])
     for name in ("S_k", "n_modes"):
@@ -315,28 +363,22 @@ def test_three_species_tables_load(tmp_path):
     for name in ("Scc0", "Scc0_sigma"):
         np.testing.assert_array_equal(np.isfinite(s_table[name][2]), [[True, False], [False, False]])
     np.testing.assert_array_equal(np.isfinite(s_table["gamma"]), [[True, True], [True, True], [True, False]])
-    np.testing.assert_array_equal(s_table["active"], [[True] * 3, [True] * 3, [False, True, True]])
+    np.testing.assert_array_equal(s_table["active"], [[True] * 3, [True] * 3, np.arange(3) != absent])
+    _assert_vector_rows(_load(tmp_path, states, ("A", "B", "C")), [states[0], states[2]])
 
-    loaded = _load(tmp_path, states, ("A", "B", "C"))
-    kept = [states[0], states[2]]
-    assert loaded.rows() == {"anchor_M": 2, "anchor_S": 2, "anchor_bulk": 2, "anchor_P": 1}
-    for active in (loaded.mobility_active, loaded.shell_active, loaded.bulk_active):
-        np.testing.assert_array_equal(active.numpy(), [[True, True, True], [False, True, True]])
-    _close(loaded.bulk_rho, [[0.2, 0.1, 0.2], [0.0, 0.15, 0.35]])
-    _close(loaded.bulk_T, [1000.0, 1500.0])
-    _close(loaded.mobility_target, [state.M_zero_wavenumber for state in kept])
-    for row, state in enumerate(kept):
-        _assert_shells(loaded, row, state)
-    np.testing.assert_array_equal(loaded.bulk_zmask.numpy(), [[True, True], [True, False]])
-    _close(loaded.bulk_target[0], states[0].fit.S_cc0)
-    _close(loaded.bulk_target[1], [[states[2].fit.S_cc0[0, 0], 0.0], [0.0, 1.0]])
+
+def test_four_species_tables_load(tmp_path):
+    states = [_state((100, 150, 200, 50), (0.3, 0.4), temperature=1000.0, n_shells=7),
+              _state((100, 0, 250, 150), (0.5,), temperature=1500.0, n_shells=10),
+              _state((0, 200, 0, 300), (0.6,), temperature=1200.0)]
+    _assert_vector_rows(_load(tmp_path, states, ("A", "B", "C", "D")), states)
 
 
 @pytest.mark.parametrize("counts, species", [((300, 200), ("A", "B")), ((200, 100, 200), ("A", "B", "C"))])
 def test_a_failed_pooled_fit_keeps_the_row_and_says_so(monkeypatch, caplog, tmp_path, counts, species):
     good = _state(counts, (0.4,), temperature=1500.0)
-    _failing_call(monkeypatch, 2)                                # two runs, then their pooled curve
-    failed = _state(counts, (0.3, 0.3), temperature=1350.0)
+    _fail_on(monkeypatch, pool_structure_factors([_run(counts, 0.3), _run(counts, 0.5)]), counts)
+    failed = _state(counts, (0.3, 0.5), temperature=1350.0)
     assert failed.eligible and failed.failed_runs == () and not failed.fit.converged
     with caplog.at_level(logging.WARNING):
         _, s_table = anchor_tables([good, failed], species)
@@ -347,23 +389,23 @@ def test_a_failed_pooled_fit_keeps_the_row_and_says_so(monkeypatch, caplog, tmp_
     np.testing.assert_array_equal(s_table["Scc0_n_shells"], [good.fit.n_shells, 0])
     np.testing.assert_array_equal(s_table["anchor_eligible"], [True, True])
 
-    loaded = _load(tmp_path, [good, failed], species)
+    loaded = _load(tmp_path, [good, failed], species, x_channel=1 if len(species) == 2 else None)
     assert loaded.rows() == {"anchor_M": 2, "anchor_S": 2, "anchor_bulk": 1, "anchor_P": 1}
     _close(loaded.mobility_target[1], failed.M_zero_wavenumber)
     _assert_shells(loaded, 1, failed)
     _close(loaded.bulk_T, [1500.0])
 
 
-@pytest.mark.parametrize("n", [2, 3, 4])
-def test_the_columns_name_what_the_tables_hold(n):
+@pytest.mark.parametrize("n, x_channel", [(2, 0), (2, 1), (3, None), (4, None)])
+def test_the_columns_name_what_the_tables_hold(n, x_channel):
     species = ("A", "B", "C", "D")[:n]
     counts = (100, 150, 200, 50)[:n]
     m_table, s_table = anchor_tables([_state(counts, (0.3,)), _state(counts, (0.4,))], species)
-    columns = anchor_columns(species)
+    columns = anchor_columns(species, x_channel=x_channel)
     assert columns["phase"] == {"mobility": "single_phase", "structure": "anchor_eligible"}
     assert columns["bulk_sigma"] is None and columns["bulk_ok"] is None
     assert ("active" in columns) == (n > 2)
-    assert columns["composition"] == ("x_B" if n == 2 else tuple(f"x_{name}" for name in species))
+    assert columns["composition"] == (f"x_{species[x_channel]}" if n == 2 else tuple(f"x_{name}" for name in species))
     composition = [columns["composition"]] if n == 2 else columns["composition"]
     both = [columns["temperature"], *columns["densities"], *composition] + (["active"] if n > 2 else [])
     assert set(both) | {columns["phase"]["mobility"], columns["mobility"]} <= set(m_table)
@@ -381,6 +423,18 @@ def test_the_columns_name_what_the_tables_hold(n):
     assert s_table["gamma"].shape == (2, n - 1) and s_table["active"].shape == (2, n)
     assert s_table["n_modes"].dtype == np.float64
     np.testing.assert_allclose([s_table[f"x_{name}"][0] for name in species], np.array(counts) / sum(counts))
+
+
+@pytest.mark.parametrize("x_channel", [None, 2, -1, True, False, 1.0, "1"])
+def test_two_species_need_the_channel_their_composition_labels(x_channel):
+    with pytest.raises(ValueError, match=f"x_channel={x_channel!r}"):
+        anchor_columns(("A", "B"), x_channel=x_channel)
+
+
+@pytest.mark.parametrize("x_channel", [0, 1, 2])
+def test_three_species_take_no_composition_channel(x_channel):
+    with pytest.raises(ValueError, match=f"x_channel={x_channel}"):
+        anchor_columns(("A", "B", "C"), x_channel=x_channel)
 
 
 @pytest.mark.parametrize("species, message", [(("A", "A"), "'A', 'A'"), (("A", ""), "''"), (("A",), "'A'"),
