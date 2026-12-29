@@ -12,12 +12,15 @@ order of the species. The runs of one state are pooled with equal weight before 
 
 A run is mixed if ``gamma_1 >= mixed_min``, unstable if ``gamma_1 <= unstable_max``, else unsure. A state is
 mixed (unstable) if at least the fraction ``agreement`` of its runs is and none is the opposite, else unsure.
+A run whose fit failed is unsure, and is listed. The two anchor tables have one row per state, and the rows of
+mixed states anchor a training: with all their runs, since choosing runs by their gamma would bias S_cc(0).
 Every number of the procedure is declared in one :class:`AnchorProcedure`; none has a default.
 """
 from __future__ import annotations
 
+import logging
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from numbers import Integral, Real
 
@@ -26,6 +29,11 @@ from scipy.optimize import least_squares
 
 from .anchors import concentration_weights, ideal_concentration_matrix
 from .extract_modes import reference_box, wavevectors
+
+_LOG = logging.getLogger(__name__)
+
+#: The classes of a run and of a state, by falling ``gamma_1``.
+CLASSES = ("mixed", "unsure", "unstable")
 
 #: Relative width in ``|k|`` within which modes are one shell: round-off, not a bin.
 SHELL_RTOL = 1e-6
@@ -457,3 +465,187 @@ def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFi
     if not all(np.all(np.isfinite(array)) for array in (S_cc0, A, L, sigma, gamma)):
         return failed(f"S_cc(0) or its error is not finite: the smallest gamma is {gamma[0]:.3g}")
     return ConcentrationFit(S_cc0=S_cc0, A=A, L=L, sigma=sigma, gamma=gamma, n_shells=k.size, converged=True, reason="")
+
+
+def run_class(gamma_1: float, procedure: AnchorProcedure) -> str:
+    """The class of one run by its smallest gamma, both limits included; NaN, a failed fit, is ``"unsure"``."""
+    if gamma_1 >= procedure.mixed_min:
+        return "mixed"
+    if gamma_1 <= procedure.unstable_max:
+        return "unstable"
+    return "unsure"
+
+
+def state_class(classes, procedure: AnchorProcedure) -> str:
+    """The class of a state from the classes of all its runs (module docstring)."""
+    classes = tuple(classes)
+    if not classes:
+        raise ValueError("classes is empty: a state without a run has no class")
+    for name in classes:
+        if name not in CLASSES:
+            raise ValueError(f"class {name!r} is not one of {CLASSES}")
+    for name, opposite in (("mixed", "unstable"), ("unstable", "mixed")):
+        if classes.count(name) / len(classes) >= procedure.agreement and opposite not in classes:
+            return name
+    return "unsure"
+
+
+@dataclass(frozen=True)
+class StateAnchor:
+    """One state (composition, temperature, pressure), measured on all of its ``R`` runs of ``n`` channels.
+
+    ``counts`` ``(n,)`` the atom numbers and ``densities`` ``(n,)`` their mean density over the runs;
+    ``structure`` the pooled ``S_ab(k)`` and ``fit`` its one fit; ``M_zero_wavenumber`` ``(n, n)`` the mean
+    mobility. ``run_gamma`` ``(R,)`` is the smallest gamma of each run's own fit, which decides ``run_classes``
+    and so ``state``. ``failed_runs`` holds the index and the reason of every run whose own fit failed: its
+    ``run_gamma`` is NaN and its class ``"unsure"``.
+    """
+
+    temperature: float
+    counts: np.ndarray
+    densities: np.ndarray
+    structure: ShellStructureFactor
+    fit: ConcentrationFit
+    run_gamma: np.ndarray
+    run_classes: tuple[str, ...]
+    failed_runs: tuple[tuple[int, str], ...]
+    state: str
+    M_zero_wavenumber: np.ndarray
+
+    @property
+    def eligible(self) -> bool:
+        """Whether the state may anchor a training: it is mixed."""
+        return self.state == "mixed"
+
+
+def state_anchor(runs, mobilities, *, counts, temperature: float, procedure: AnchorProcedure) -> StateAnchor:
+    """Measure one state from its runs: each is fitted for its class, their mean once for ``S_cc(0)``.
+
+    ``runs`` are the :class:`ShellStructureFactor` of the runs, with every stored shell; ``mobilities`` are
+    their ``(n, n)`` :attr:`aipf.pipeline.anchors.RunMobility.M_zero_wavenumber` in the same order; ``counts``
+    ``(n,)`` are the atom numbers. Every run enters both means with equal weight, whatever its class.
+    """
+    if not isinstance(temperature, Real) or not math.isfinite(temperature) or not temperature > 0.0:
+        raise ValueError(f"temperature={temperature!r} is not a finite positive temperature")
+    runs = list(runs)
+    mobilities = [np.asarray(mobility, dtype=np.float64) for mobility in mobilities]
+    if len(mobilities) != len(runs):
+        raise ValueError(f"{len(mobilities)} mobilities against {len(runs)} runs: every run gives one of each")
+    pooled = pool_structure_factors(runs)
+
+    def fitted(sf: ShellStructureFactor) -> ConcentrationFit:
+        S_cc, ideal = concentration_structure_factor(sf, counts)
+        return fit_concentration_zero(sf.k, S_cc, sf.n_modes, ideal=ideal, k_max=procedure.structure_k_max)
+
+    fits = [fitted(run) for run in runs]
+    numbers = np.array(counts, dtype=np.float64)
+    present = np.ix_(numbers > 0.0, numbers > 0.0)
+    for index, mobility in enumerate(mobilities):
+        if mobility.shape != (numbers.size, numbers.size):
+            raise ValueError(f"mobility {index} has shape {mobility.shape} against {numbers.size} channels")
+        if not np.all(np.isfinite(mobility[present])):
+            raise ValueError(f"mobility {index} is not finite on the species present: {mobility.tolist()}")
+
+    failed = tuple((index, fit.reason) for index, fit in enumerate(fits) if not fit.converged)
+    if failed:
+        _LOG.warning("the S_cc(0) fit failed for %d of %d runs at T=%g with atom numbers %s; they count as unsure. "
+                     "The first, run %d: %s", len(failed), len(runs), temperature, numbers.tolist(), *failed[0])
+    gamma = np.array([fit.gamma[0] for fit in fits])
+    classes = tuple(run_class(value, procedure) for value in gamma)
+    return StateAnchor(
+        temperature=float(temperature), counts=numbers, densities=numbers / pooled.volume, structure=pooled,
+        fit=fitted(pooled), run_gamma=gamma, run_classes=classes, failed_runs=failed,
+        state=state_class(classes, procedure), M_zero_wavenumber=np.mean(mobilities, axis=0))
+
+
+def _species_names(species) -> tuple[str, ...]:
+    names = species if isinstance(species, str) else tuple(species)
+    if (isinstance(names, str) or not all(isinstance(name, str) and name for name in names)
+            or len(names) < 2 or len(set(names)) != len(names)):
+        raise ValueError(f"species={names!r} is not a sequence of two or more different names, one per channel")
+    return names
+
+
+def _padded(arrays: Sequence[np.ndarray], shape: tuple[int, ...]) -> np.ndarray:
+    """``(rows, *shape)`` float64: each array in the leading corner of its row, NaN elsewhere."""
+    out = np.full((len(arrays), *shape), np.nan)
+    for row, array in zip(out, arrays):
+        row[tuple(slice(size) for size in array.shape)] = array
+    return out
+
+
+def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """``(m_table, s_table)``: the arrays of the mobility and the structure table, one row per state, in order.
+
+    Save each with ``np.savez(path, **table)``; :func:`anchor_columns` declares them to
+    :meth:`aipf.train.anchors.AnchorTables.load`. ``species`` names the channels in order. States of every
+    class have a row, and the flags ``single_phase`` and ``anchor_eligible`` are true for the mixed ones. The
+    tables keep every pooled shell, NaN beyond a row's last one. ``Scc0`` and ``Scc0_sigma`` are ``(rows,)``
+    for two species and ``(rows, n - 1, n - 1)`` beyond, NaN outside the block of a row's species and
+    everywhere if the pooled fit failed: such a row, if mixed, still anchors the mobility and the shells.
+    """
+    names = _species_names(species)
+    states = list(states)
+    if not states:
+        raise ValueError("states is empty: there is no row to write")
+    n = len(names)
+    for row, state in enumerate(states):
+        if state.counts.size != n:
+            raise ValueError(f"state {row} has {state.counts.size} channels against species={names!r}")
+        if not state.fit.converged:
+            _LOG.warning("row %d (%s, T=%g) has no S_cc(0), its pooled fit failed: %s",
+                         row, state.state, state.temperature, state.fit.reason)
+    counts = np.array([state.counts for state in states])
+    fractions = counts / counts.sum(axis=1, keepdims=True)
+    densities = np.array([state.densities for state in states])
+    eligible = np.array([state.eligible for state in states])
+    shared = {
+        "T_K": np.array([state.temperature for state in states]),
+        **{f"x_{name}": fractions[:, channel] for channel, name in enumerate(names)},
+        **{f"rho_{name}": densities[:, channel] for channel, name in enumerate(names)},
+        "active": counts > 0.0,
+        "state_class": np.array([state.state for state in states]),
+        "n_runs": np.array([len(state.run_classes) for state in states]),
+        "n_failed_fits": np.array([len(state.failed_runs) for state in states]),
+    }
+    m_table = {**shared, "single_phase": eligible,
+               "M_k0": np.array([state.M_zero_wavenumber for state in states])}
+    shells = max(state.structure.k.size for state in states)
+    target, sigma = (_padded([getattr(state.fit, name) for state in states], (n - 1, n - 1))
+                     for name in ("S_cc0", "sigma"))
+    s_table = {
+        **shared, "anchor_eligible": eligible,
+        "k_shells": _padded([state.structure.k for state in states], (shells,)),
+        "S_k": _padded([state.structure.S for state in states], (shells, n, n)),
+        "n_modes": _padded([state.structure.n_modes for state in states], (shells,)),
+        "Scc0": target[:, 0, 0] if n == 2 else target,
+        "Scc0_sigma": sigma[:, 0, 0] if n == 2 else sigma,
+        "gamma": _padded([state.fit.gamma for state in states], (n - 1,)),
+        "Scc0_n_shells": np.array([state.fit.n_shells for state in states]),
+        "Scc0_converged": np.array([state.fit.converged for state in states]),
+    }
+    return m_table, s_table
+
+
+def anchor_columns(species) -> dict:
+    """The ``columns`` block with which :meth:`aipf.train.anchors.AnchorTables.load` reads both tables.
+
+    For two species ``composition`` is the fraction of channel 1, so the system declares
+    ``table_keys["x_channel"] = 1``; beyond, it is one fraction per channel, with the ``active`` mask.
+    ``bulk_sigma`` is ``None``: ``Scc0_sigma`` measures the fit and is not a weight (:class:`ConcentrationFit`).
+    """
+    names = _species_names(species)
+    fractions = tuple(f"x_{name}" for name in names)
+    columns = {
+        "phase": {"mobility": "single_phase", "structure": "anchor_eligible"},
+        "temperature": "T_K",
+        "densities": tuple(f"rho_{name}" for name in names),
+        "composition": fractions[1] if len(names) == 2 else fractions,
+        "mobility": "M_k0",
+        "shells": "k_shells",
+        "structure": "S_k",
+        "bulk_target": "Scc0",
+        "bulk_sigma": None,
+        "bulk_ok": None,
+    }
+    return columns if len(names) == 2 else {**columns, "active": "active"}

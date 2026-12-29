@@ -86,6 +86,25 @@ from .anchors import (  # noqa: F401
     single_phase,
     time_fifths,
 )
+from .structure_factor import (  # noqa: F401
+    CLASSES,
+    POOL_K_RTOL,
+    SHELL_RTOL,
+    AnchorProcedure,
+    ConcentrationFit,
+    ShellStructureFactor,
+    StateAnchor,
+    anchor_columns,
+    anchor_tables,
+    concentration_structure_factor,
+    fit_concentration_zero,
+    mode_covariance,
+    pool_structure_factors,
+    run_class,
+    shell_structure_factor,
+    state_anchor,
+    state_class,
+)
 # ``modes.modes`` is not re-exported: the name would shadow the submodule.
 # Reach it as ``from aipf.pipeline.modes import modes``.
 from .modes import (  # noqa: F401
