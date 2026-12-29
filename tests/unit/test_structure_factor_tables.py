@@ -15,7 +15,7 @@ from aipf import pipeline
 from aipf.paths import Paths
 from aipf.pipeline import structure_factor
 from aipf.pipeline.structure_factor import (
-    CLASSES,
+    STATE_CLASSES,
     AnchorProcedure,
     ShellStructureFactor,
     anchor_columns,
@@ -95,7 +95,7 @@ def _fail_on(monkeypatch, sf, counts) -> None:
 def test_the_package_exports_every_public_name_of_the_module():
     public = {name for name, value in vars(structure_factor).items() if not name.startswith("_")
               and (name.isupper() or getattr(value, "__module__", None) == structure_factor.__name__)}
-    assert {"CLASSES", "SHELL_RTOL", "StateAnchor", "anchor_tables"} <= public
+    assert {"STATE_CLASSES", "SHELL_RTOL", "StateAnchor", "anchor_tables"} <= public
     for name in public:
         assert getattr(pipeline, name) is getattr(structure_factor, name)
 
@@ -109,7 +109,7 @@ def test_the_limits_belong_to_their_classes():
                             (np.nextafter(0.05, 1.0), "unsure"), (0.05, "unstable"), (0.0, "unstable"),
                             (math.nan, "unsure")):
         assert run_class(gamma, procedure) == expected, gamma
-    assert CLASSES == ("mixed", "unsure", "unstable")
+    assert STATE_CLASSES == ("mixed", "unsure", "unstable")
 
 
 @pytest.mark.parametrize("mixed, unsure, unstable, agreement, expected", [
@@ -234,6 +234,32 @@ def test_a_mobility_may_be_missing_on_an_absent_species():
     np.testing.assert_allclose(measured[np.ix_([0, 2], [0, 2])], _GOOD[np.ix_([0, 2], [0, 2])], rtol=1e-14)
 
 
+def test_a_mean_mobility_with_a_negative_eigenvalue_is_reported(caplog):
+    """Eigenvalues -1 and 3 on the species present; the absent one is not read. The row stays as measured."""
+    indefinite = np.array([[1.0, math.nan, 2.0], [math.nan] * 3, [2.0, math.nan, 1.0]])
+    with caplog.at_level(logging.WARNING):
+        state = _anchor([indefinite, indefinite], temperature=1350.0)
+    message, = [record.getMessage() for record in caplog.records]
+    assert "mobility" in message and "T=1350" in message and "smallest eigenvalue -1;" in message
+    assert state.eligible
+    m_table, _ = anchor_tables([state], ("A", "B", "C"))
+    np.testing.assert_array_equal(m_table["single_phase"], [True])
+    np.testing.assert_array_equal(m_table["M_k0"], [indefinite])
+
+
+def test_only_the_mean_mobility_is_judged_and_only_beyond_round_off(caplog):
+    present = np.array([1.0, 0.0, 1.0])
+    indefinite = np.array([[1.0, 0.0, 2.0], [0.0] * 3, [2.0, 0.0, 1.0]])
+    singular = np.outer(present, present)
+    with caplog.at_level(logging.WARNING):
+        _anchor([indefinite, 5.0 * np.diag(present)])
+        _anchor([singular, singular])
+        _anchor([singular - 1e-7 * np.diag(present)] * 2)
+        assert not caplog.records
+        _anchor([singular - 1e-5 * np.diag(present)] * 2)
+    assert len(caplog.records) == 1
+
+
 @pytest.mark.parametrize("temperature", [0.0, -1.0, math.nan, math.inf, "1000"])
 def test_a_temperature_that_is_not_positive_and_finite_is_refused(temperature):
     with pytest.raises(ValueError, match="temperature"):
@@ -305,6 +331,17 @@ def test_the_two_tables_carry_the_same_flag():
         np.testing.assert_array_equal(table["n_failed_fits"], [0] * 5)
 
 
+@pytest.mark.parametrize("counts, species", [((300, 200), ("A", "B")), ((200, 100, 200), ("A", "B", "C"))])
+def test_the_structure_table_holds_the_slope_of_the_fit(counts, species):
+    states = [_state(counts, (0.4,), stiffness=stiffness) for stiffness in (20.0, 35.0)]
+    _, s_table = anchor_tables(states, species)
+    m = len(counts) - 1
+    expected = [stiffness * (np.eye(m) + 0.2) for stiffness in (20.0, 35.0)]
+    np.testing.assert_allclose(s_table["Scc0_L"], np.reshape(expected, s_table["Scc0"].shape), rtol=1e-5)
+    np.testing.assert_array_equal(s_table["Scc0_L"], np.reshape([state.fit.L for state in states],
+                                                                s_table["Scc0"].shape))
+
+
 @pytest.mark.parametrize("x_channel", [0, 1])
 def test_two_species_tables_load(tmp_path, x_channel):
     states = [_state((300, 200), (0.3, 0.5), temperature=1000.0, n_shells=10),
@@ -360,7 +397,7 @@ def test_three_species_tables_load(tmp_path, absent):
     for name in ("S_k", "n_modes"):
         padded = np.isnan(s_table[name].reshape(3, 10, -1)).all(axis=2)
         np.testing.assert_array_equal(padded, np.isnan(s_table["k_shells"]))
-    for name in ("Scc0", "Scc0_sigma"):
+    for name in ("Scc0", "Scc0_sigma", "Scc0_L"):
         np.testing.assert_array_equal(np.isfinite(s_table[name][2]), [[True, False], [False, False]])
     np.testing.assert_array_equal(np.isfinite(s_table["gamma"]), [[True, True], [True, True], [True, False]])
     np.testing.assert_array_equal(s_table["active"], [[True] * 3, [True] * 3, np.arange(3) != absent])
@@ -384,7 +421,8 @@ def test_a_failed_pooled_fit_keeps_the_row_and_says_so(monkeypatch, caplog, tmp_
         _, s_table = anchor_tables([good, failed], species)
     message, = [record.getMessage() for record in caplog.records]
     assert "row 1" in message and "1350" in message and failed.fit.reason in message
-    assert np.isnan(s_table["Scc0"][1]).all() and np.isnan(s_table["Scc0_sigma"][1]).all()
+    for name in ("Scc0", "Scc0_sigma", "Scc0_L", "gamma"):
+        assert np.isfinite(s_table[name][0]).all() and np.isnan(s_table[name][1]).all()
     np.testing.assert_array_equal(s_table["Scc0_converged"], [True, False])
     np.testing.assert_array_equal(s_table["Scc0_n_shells"], [good.fit.n_shells, 0])
     np.testing.assert_array_equal(s_table["anchor_eligible"], [True, True])
@@ -415,11 +453,11 @@ def test_the_columns_name_what_the_tables_hold(n, x_channel):
     shared = {"T_K", "active", "state_class", "n_runs", "n_failed_fits",
               *(f"{kind}_{name}" for kind in ("x", "rho") for name in species)}
     assert set(m_table) == shared | {"single_phase", "M_k0"}
-    assert set(s_table) == shared | {"anchor_eligible", "k_shells", "S_k", "n_modes", "Scc0", "Scc0_sigma", "gamma",
-                                     "Scc0_n_shells", "Scc0_converged"}
+    assert set(s_table) == shared | {"anchor_eligible", "k_shells", "S_k", "n_modes", "Scc0", "Scc0_sigma", "Scc0_L",
+                                     "gamma", "Scc0_n_shells", "Scc0_converged"}
     block = (2,) if n == 2 else (2, n - 1, n - 1)
     assert m_table["M_k0"].shape == (2, n, n) and s_table["S_k"].shape == (2, 8, n, n)
-    assert s_table["Scc0"].shape == s_table["Scc0_sigma"].shape == block
+    assert s_table["Scc0"].shape == s_table["Scc0_sigma"].shape == s_table["Scc0_L"].shape == block
     assert s_table["gamma"].shape == (2, n - 1) and s_table["active"].shape == (2, n)
     assert s_table["n_modes"].dtype == np.float64
     np.testing.assert_allclose([s_table[f"x_{name}"][0] for name in species], np.array(counts) / sum(counts))

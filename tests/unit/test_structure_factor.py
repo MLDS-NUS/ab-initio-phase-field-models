@@ -249,6 +249,66 @@ def test_bad_input_is_refused():
             mode_covariance(amplitudes)
 
 
+@pytest.mark.parametrize("change", [
+    lambda labels: np.where(np.arange(27)[:, None] == 3, np.nan, labels),
+    lambda labels: np.where(np.arange(27)[:, None] == 3, np.inf, labels),
+    lambda labels: labels + 0.5 * np.isin(np.arange(27), (3, 5))[:, None],
+    lambda labels: np.where(np.arange(27)[:, None] < 3, 0.0, 2 * np.pi * labels / 10.0),
+], ids=["nan", "inf", "half", "wavevectors"])
+def test_labels_that_are_not_whole_numbers_are_refused(change):
+    labels = _cube(1)
+    good = _covariance(len(labels), 2, seed=6)
+    whole = shell_structure_factor(good, [[10.0] * 3], labels, reference_rule="first_frame")
+    floats = shell_structure_factor(good, [[10.0] * 3], labels.astype(np.float64), reference_rule="first_frame")
+    assert np.array_equal(floats.S, whole.S)
+    with pytest.raises(ValueError, match="nvec .*mode 3"):
+        shell_structure_factor(good, [[10.0] * 3], change(labels), reference_rule="first_frame")
+
+
+def _measured(covariance) -> ShellStructureFactor:
+    return shell_structure_factor(covariance, [[10.0] * 3], _cube(1), reference_rule="first_frame")
+
+
+@pytest.mark.parametrize("imaginary", [0.0, 1.0])
+def test_a_covariance_with_a_negative_diagonal_is_refused(imaginary):
+    good = _covariance(27, 3, seed=6) * (1.0 + 0.0j if imaginary else 1.0)
+    good[3, 1] = good[3, :, 1] = 0.0
+    for share, refused in ((1e-7, False), (1e-5, True), (1.0, True)):
+        covariance = good.copy()
+        for mode in (3, 5) if refused else (3,):
+            covariance[mode, 1, 1] = -share * good[mode].diagonal().real.max()
+        if refused:
+            with pytest.raises(ValueError, match="negative .*channel 1 .*mode 3"):
+                _measured(covariance)
+        else:
+            _measured(covariance)
+
+
+@pytest.mark.parametrize("phase", [1.0, -1.0, 1j])
+def test_a_covariance_above_the_bound_of_its_diagonal_is_refused(phase):
+    good = _covariance(27, 3, seed=6) * (1.0 + 0.0j if phase == 1j else 1.0)
+    for excess, refused in ((1e-7, False), (1e-5, True), (1.0, True)):
+        covariance = good.copy()
+        for mode in (3, 5) if refused else (3,):
+            value = phase * (1.0 + excess) * math.sqrt(good[mode, 0, 0].real * good[mode, 2, 2].real)
+            covariance[mode, 0, 2], covariance[mode, 2, 0] = value, np.conj(value)
+        if refused:
+            with pytest.raises(ValueError, match="channels 0 and 2 .*mode 3"):
+                _measured(covariance)
+        else:
+            _measured(covariance)
+
+
+def test_one_frame_and_an_absent_channel_are_covariances():
+    rho = _amplitudes(1, 3, 27, seed=13)
+    rho[:, 1] = 0.0
+    for covariance in (mode_covariance(rho), np.einsum("fam,fbm->mab", rho, rho.conj())):
+        size = np.sqrt(np.diagonal(covariance, axis1=1, axis2=2).real)
+        assert np.allclose(np.abs(np.einsum("am,bm->mab", rho[0], rho[0].conj())), size[:, :, None] * size[:, None])
+        sf = _measured(covariance)
+        assert np.all(sf.S[:, 1] == 0.0) and np.all(sf.S[:, 0, 0] > 0.0)
+
+
 # ---------------------------------------------------------------------------
 # pooling
 # ---------------------------------------------------------------------------
@@ -339,3 +399,15 @@ def test_an_absent_channel_leaves_the_two_channel_result(absent):
 def test_counts_without_a_concentration_block_are_refused(n_channels, counts):
     with pytest.raises(ValueError, match="counts"):
         concentration_structure_factor(_run(n_channels=n_channels), counts)
+
+
+@pytest.mark.parametrize("counts, channel", [((50, 0, 50), 1), ((0, 50, 50), 0), ((0, 0, 100, 100), 0)])
+def test_a_zero_count_for_a_channel_with_a_signal_is_refused(counts, channel):
+    run = _run(n_channels=len(counts))
+    with pytest.raises(ValueError, match=f"counts=.*channel {channel}"):
+        concentration_structure_factor(run, counts)
+    faint = np.where(np.arange(len(counts)) == channel, 1e-9, 0.0)
+    S = np.where(np.outer(counts, counts) > 0, run.S, 0.0) + np.diag(faint) * (np.arange(5) == 4)[:, None, None]
+    with pytest.raises(ValueError, match=f"counts=.*channel {channel}"):
+        concentration_structure_factor(ShellStructureFactor(k=run.k, S=S, n_modes=run.n_modes, volume=run.volume),
+                                       counts)

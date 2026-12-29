@@ -277,6 +277,16 @@ def test_a_flat_curve_has_no_length():
     assert fit.S_cc0[0, 0] == pytest.approx(0.17, abs=1e-6)
 
 
+def test_a_curve_that_rises_from_zero_wavenumber_is_outside_the_form():
+    """The known limit of the form: ``L`` cannot be negative, so ``S_cc(0)`` of a rising curve comes out too high."""
+    k, n_modes = _shells(15)
+    true = 0.07
+    fit = _fit(k, true + 0.2 * k ** 2, n_modes)
+    assert fit.converged
+    assert 0.0 <= fit.L[0, 0] < 1e-6
+    assert fit.S_cc0[0, 0] > 1.05 * true
+
+
 def test_the_limit_is_strict():
     k, S, n_modes = _curve(1)
     limit = float(k[6])
@@ -366,5 +376,26 @@ def test_bad_input_is_refused():
     lopsided = np.broadcast_to(np.array([[1.0, 0.3], [0.1, 1.0]]), (k.size, 2, 2))
     refused("symmetric", S_cc=lopsided, ideal=np.eye(2))
     refused("symmetric", S_cc=np.broadcast_to(np.eye(2), (k.size, 2, 2)), ideal=np.array([[1.0, 0.3], [0.1, 1.0]]))
+    refused("^S_cc .*negative eigenvalue", S_cc=np.where(np.arange(k.size)[:, None, None] == 5, -1e-12, S))
     # A hole at or above the limit is never read.
     assert _fit(k, holed, n_modes, k_max=float(k[5])).n_shells == 5
+
+
+@pytest.mark.parametrize("m", [1, 2, 3])
+def test_a_negative_structure_factor_is_refused(m):
+    k, n_modes = _shells(8)
+    turn, _ = np.linalg.qr(np.random.default_rng(m).normal(size=(m, m)))
+
+    def curve(share: float) -> np.ndarray:
+        """Shells 5 and 7 have the lowest eigenvalue ``-share`` times the largest one."""
+        values = np.full((k.size, m), 0.2)
+        values[[5, 7], 0] = -0.2 * share
+        S = np.einsum("ai,si,bi->sab", turn, values, turn)
+        return 0.5 * (S + S.transpose(0, 2, 1))
+
+    for share in (1.0, 1e-5):
+        with pytest.raises(ValueError, match=f"S_cc has a negative eigenvalue at k={k[5]:.6g}: "):
+            _fit(k, curve(share), n_modes, ideal=0.21 * np.eye(m))
+    if m > 1:                                                   # one mode has no larger eigenvalue to be small against
+        assert _fit(k, curve(1e-7), n_modes, ideal=0.21 * np.eye(m)).n_shells == 8
+    assert _fit(k, curve(1.0), n_modes, ideal=0.21 * np.eye(m), k_max=float(k[5])).n_shells == 5

@@ -10,6 +10,12 @@ positive definite and L positive semi-definite, and minimises the squares of ``n
 all matrix elements, ``R = S_id^(-1/2)`` and ``n_s`` the modes of the shell, so gamma does not depend on the
 order of the species. The runs of one state are pooled with equal weight before the fit.
 
+The domain of the form: ``S_cc(k)`` must be largest at ``k = 0`` and fall with k below ``k_max``, since a positive
+semi-definite L gives no other curve. A mixture that prefers unlike neighbours can have an S_cc(k) that rises from
+``k = 0``. The fit then ends at ``L = 0`` with a flat average: S_cc(0) is too high, gamma too low, and nothing
+fails. So L at zero together with a rising curve means that S_cc(0) is not measured. L at zero alone does not: an
+ideal mixture has a flat curve, and about half of its noisy fits end there. Look at S_cc(k) of a new system first.
+
 A run is mixed if ``gamma_1 >= mixed_min``, unstable if ``gamma_1 <= unstable_max``, else unsure. A state is
 mixed (unstable) if at least the fraction ``agreement`` of its runs is and none is the opposite, else unsure.
 A run whose fit failed is unsure, and is listed. The two anchor tables have one row per state, and the rows of
@@ -33,7 +39,7 @@ from .extract_modes import reference_box, wavevectors
 _LOG = logging.getLogger(__name__)
 
 #: The classes of a run and of a state, by falling ``gamma_1``.
-CLASSES = ("mixed", "unsure", "unstable")
+STATE_CLASSES = ("mixed", "unsure", "unstable")
 
 #: Relative width in ``|k|`` within which modes are one shell: round-off, not a bin.
 SHELL_RTOL = 1e-6
@@ -41,8 +47,9 @@ SHELL_RTOL = 1e-6
 #: Largest relative spread of one shell's wavenumber over the runs pooled together (their boxes differ a little).
 POOL_K_RTOL = 0.01
 
-#: Largest asymmetry of a covariance's real part, relative to ``sqrt(C_aa C_bb)``.
-_SYMMETRY_RTOL = 1e-6
+#: Round-off allowed in what a measured matrix must be: its asymmetry and its excess over the bound of its diagonal,
+#: relative to ``sqrt(C_aa C_bb)``, and a negative diagonal or eigenvalue, relative to the largest of the matrix.
+_ROUND_OFF_RTOL = 1e-6
 
 #: Smallest eigenvalue a straight-line start may have, relative to the largest eigenvalue of ``S_cc(k)^-1``.
 _START_FLOOR = 1e-3
@@ -60,7 +67,9 @@ class AnchorProcedure:
     ``mixed_min``, ``unstable_max``, ``agreement``: the bounds on ``gamma_1`` and the fraction of a state's
     runs that must agree (module docstring). ``window_start``: the fraction of a run dropped from its start.
     ``lags`` (frames, strictly increasing), ``min_lag`` (time), ``extrapolation_k_max``: the settings of
-    :func:`aipf.pipeline.anchors.run_mobility`. Wavenumbers are in the reciprocal of the box's unit.
+    :func:`aipf.pipeline.anchors.run_mobility`. That function also needs ``band``, which is passed to it separately:
+    ``M_zero_wavenumber``, the mobility of the tables, does not use it. Wavenumbers are in the reciprocal of the
+    box's unit.
     """
 
     structure_k_max: float
@@ -100,8 +109,7 @@ class AnchorProcedure:
             raise ValueError(f"lags={lags!r} are not all whole frame offsets of at least one")
         if any(later <= lag for lag, later in zip(lags, lags[1:])):
             raise ValueError(
-                f"lags={lags!r} are not strictly increasing: the lag intercept is fitted from the trace maximum "
-                f"to the end of the list")
+                f"lags={lags!r} are not strictly increasing: give each lag once, from the shortest to the longest")
         if len(lags) < 3:
             raise ValueError(f"lags={lags!r} has fewer than the three points a line with a residual needs")
         object.__setattr__(self, "lags", tuple(int(lag) for lag in lags))
@@ -153,7 +161,8 @@ def shell_structure_factor(covariance, box_lengths, nvec, *, reference_rule) -> 
     ``(n_frames, 3)``; ``nvec`` ``(n_modes, 3)`` integer labels. ``V`` and ``k = 2 pi n / L`` are of the box
     ``reference_rule`` names (:func:`aipf.pipeline.extract_modes.reference_box`), which must be the rule the
     labels were chosen under. A shell is the modes of equal ``|k|`` up to :data:`SHELL_RTOL`; the uniform mode
-    is dropped.
+    is dropped. Labels that are not whole numbers are refused, and so is a matrix that is no covariance: a negative
+    diagonal, or ``|C_ab| > sqrt(C_aa C_bb)``.
     """
     c = np.asarray(covariance)
     if c.ndim != 3 or c.shape[1] != c.shape[2]:
@@ -164,14 +173,32 @@ def shell_structure_factor(covariance, box_lengths, nvec, *, reference_rule) -> 
     k = np.linalg.norm(wavevectors(nvec, lengths), axis=1)
     if k.shape[0] != c.shape[0]:
         raise ValueError(f"{k.shape[0]} labels against a covariance of {c.shape[0]} modes")
+    labels = np.asarray(nvec, dtype=np.float64)
+    whole = np.all(np.isfinite(labels) & (labels == np.rint(labels)), axis=1)
+    if not whole.all():
+        mode = int(np.argmin(whole))
+        raise ValueError(f"nvec holds {labels[mode].tolist()} at mode {mode}, which is not a label of three whole "
+                         f"numbers")
     if not np.all(np.isfinite(c)):
         raise ValueError(f"covariance is not finite at mode {int(np.argwhere(~np.isfinite(c))[0, 0])}")
+    modulus = np.abs(c)
     c = c.real.astype(np.float64)
-    size = np.sqrt(np.abs(np.diagonal(c, axis1=1, axis2=2)))
-    skew = np.abs(c - c.transpose(0, 2, 1)) > _SYMMETRY_RTOL * size[:, :, None] * size[:, None, :]
+    diagonal = np.diagonal(c, axis1=1, axis2=2)
+    negative = diagonal < -_ROUND_OFF_RTOL * np.abs(diagonal).max(axis=1, keepdims=True)
+    if negative.any():
+        mode, a = (int(index) for index in np.argwhere(negative)[0])
+        raise ValueError(f"covariance has the negative diagonal {diagonal[mode, a]:.6g} for channel {a} at mode {mode}")
+    size = np.sqrt(np.abs(diagonal))
+    bound = size[:, :, None] * size[:, None, :]
+    skew = np.abs(c - c.transpose(0, 2, 1)) > _ROUND_OFF_RTOL * bound
     if skew.any():
         mode = int(np.argwhere(skew)[0, 0])
         raise ValueError(f"covariance has a real part that is not symmetric at mode {mode}: {c[mode].tolist()}")
+    above = modulus > (1.0 + _ROUND_OFF_RTOL) * bound
+    if above.any():
+        mode, a, b = (int(index) for index in np.argwhere(above)[0])
+        raise ValueError(f"covariance has |C_ab|={modulus[mode, a, b]:.6g} for channels {a} and {b} at mode {mode}, "
+                         f"above sqrt(C_aa C_bb)={bound[mode, a, b]:.6g}: no amplitudes have this covariance")
 
     order = np.argsort(k, kind="stable")
     order = order[k[order] > 0.0]
@@ -225,6 +252,7 @@ def concentration_structure_factor(sf: ShellStructureFactor, counts) -> tuple[np
 
     ``counts`` ``(n,)`` are the atom numbers, ``x = counts / sum``, ``rho_tot = sum(counts) / sf.volume``, and
     ``m`` is one less than the species present. Two channels give ``Z = (x_1, -x_0)`` and ``S_id = x (1 - x)``.
+    A channel without atoms must have a structure factor of zero.
     """
     numbers = np.asarray(counts, dtype=np.float64)
     if numbers.shape != (sf.S.shape[1],):
@@ -234,6 +262,10 @@ def concentration_structure_factor(sf: ShellStructureFactor, counts) -> tuple[np
         raise ValueError(f"counts={numbers.tolist()} are not finite non-negative atom numbers")
     if np.count_nonzero(numbers) < 2:
         raise ValueError(f"counts={numbers.tolist()} has fewer than two species: there is no concentration block")
+    for channel in np.flatnonzero(numbers == 0.0):
+        if np.any(sf.S[:, channel] != 0.0):
+            raise ValueError(f"counts={numbers.tolist()} has no atom in channel {channel}, whose structure factor is "
+                             f"not zero: these are not the counts of its channels")
     total = float(numbers.sum())
     x = numbers / total
     z = np.atleast_2d(concentration_weights(x))
@@ -387,17 +419,23 @@ def _raise_eigenvalues(matrix, floor: float) -> np.ndarray:
 
 def _symmetric(matrices) -> bool:
     size = np.sqrt(np.abs(np.diagonal(matrices, axis1=-2, axis2=-1)))
-    bound = _SYMMETRY_RTOL * size[..., :, None] * size[..., None, :]
+    bound = _ROUND_OFF_RTOL * size[..., :, None] * size[..., None, :]
     return bool(np.all(np.abs(matrices - np.swapaxes(matrices, -1, -2)) <= bound))
+
+
+def _has_negative_eigenvalue(matrices) -> np.ndarray:
+    """``(...,)`` bool for symmetric ``(..., m, m)``: the smallest eigenvalue is below zero by more than round-off."""
+    values = np.linalg.eigvalsh(matrices)
+    return values[..., 0] < -_ROUND_OFF_RTOL * np.abs(values).max(axis=-1)
 
 
 def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFit:
     """``S_cc(0)`` of one curve by the constrained fit of the module docstring, over the shells ``0 < k < k_max``.
 
     ``k`` ``(s,)`` ascending, ``S_cc`` ``(s, m, m)`` and ``n_modes`` ``(s,)`` per shell, ``ideal`` ``(m, m)`` the
-    ``S_id`` of :func:`concentration_structure_factor`. The errors are propagated linearly from A and L
-    (:class:`ConcentrationFit` says what they assume). The fit needs at least three shells; one that
-    fails is returned with ``converged`` False.
+    ``S_id`` of :func:`concentration_structure_factor`. An ``S_cc`` with a negative eigenvalue at a shell that is
+    fitted is refused. The errors are propagated linearly from A and L (:class:`ConcentrationFit` says what they
+    assume). The fit needs at least three shells; one that fails is returned with ``converged`` False.
     """
     k, S, number, ideal = (np.asarray(value, dtype=np.float64) for value in (k, S_cc, n_modes, ideal))
     if not isinstance(k_max, Real) or not math.isfinite(k_max) or not k_max > 0.0:
@@ -426,6 +464,10 @@ def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFi
     if not _symmetric(S):
         shell = next(index for index, matrix in enumerate(S) if not _symmetric(matrix))
         raise ValueError(f"S_cc is not symmetric at k={k[shell]:.6g}: {S[shell].tolist()}")
+    negative = _has_negative_eigenvalue(S)
+    if negative.any():
+        shell = int(np.argmax(negative))
+        raise ValueError(f"S_cc has a negative eigenvalue at k={k[shell]:.6g}: {S[shell].tolist()}")
 
     def failed(reason: str) -> ConcentrationFit:
         S_cc0, A, L, sigma = (np.full((m, m), np.nan) for _ in range(4))
@@ -482,8 +524,8 @@ def state_class(classes, procedure: AnchorProcedure) -> str:
     if not classes:
         raise ValueError("classes is empty: a state without a run has no class")
     for name in classes:
-        if name not in CLASSES:
-            raise ValueError(f"class {name!r} is not one of {CLASSES}")
+        if name not in STATE_CLASSES:
+            raise ValueError(f"class {name!r} is not one of {STATE_CLASSES}")
     for name, opposite in (("mixed", "unstable"), ("unstable", "mixed")):
         if classes.count(name) / len(classes) >= procedure.agreement and opposite not in classes:
             return name
@@ -523,7 +565,8 @@ def state_anchor(runs, mobilities, *, counts, temperature: float, procedure: Anc
 
     ``runs`` are the :class:`ShellStructureFactor` of the runs, with every stored shell; ``mobilities`` are
     their ``(n, n)`` :attr:`aipf.pipeline.anchors.RunMobility.M_zero_wavenumber` in the same order; ``counts``
-    ``(n,)`` are the atom numbers. Every run enters both means with equal weight, whatever its class.
+    ``(n,)`` are the atom numbers. Every run enters both means with equal weight, whatever its class. A mean
+    mobility with a negative eigenvalue on the species present is kept, and a warning says so.
     """
     if not isinstance(temperature, Real) or not math.isfinite(temperature) or not temperature > 0.0:
         raise ValueError(f"temperature={temperature!r} is not a finite positive temperature")
@@ -550,12 +593,18 @@ def state_anchor(runs, mobilities, *, counts, temperature: float, procedure: Anc
     if failed:
         _LOG.warning("the S_cc(0) fit failed for %d of %d runs at T=%g with atom numbers %s; they count as unsure. "
                      "The first, run %d: %s", len(failed), len(runs), temperature, numbers.tolist(), *failed[0])
+    mean_mobility = np.mean(mobilities, axis=0)
+    symmetric = 0.5 * (mean_mobility + mean_mobility.T)[present]
+    if _has_negative_eigenvalue(symmetric):
+        _LOG.warning("the mean mobility at T=%g with atom numbers %s is not positive semi-definite on the species "
+                     "present, smallest eigenvalue %.6g; the row keeps it",
+                     temperature, numbers.tolist(), np.linalg.eigvalsh(symmetric)[0])
     gamma = np.array([fit.gamma[0] for fit in fits])
     classes = tuple(run_class(value, procedure) for value in gamma)
     return StateAnchor(
         temperature=float(temperature), counts=numbers, densities=numbers / pooled.volume, structure=pooled,
         fit=fitted(pooled), run_gamma=gamma, run_classes=classes, failed_runs=failed,
-        state=state_class(classes, procedure), M_zero_wavenumber=np.mean(mobilities, axis=0))
+        state=state_class(classes, procedure), M_zero_wavenumber=mean_mobility)
 
 
 def _species_names(species) -> tuple[str, ...]:
@@ -584,9 +633,10 @@ def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.
 
     ``species`` names the channels in order. States of every class have a row, and the flags ``single_phase``
     and ``anchor_eligible`` are true for the mixed ones. The tables keep every pooled shell, NaN beyond a row's
-    last one. ``Scc0`` and ``Scc0_sigma`` are ``(rows,)`` for two species and ``(rows, n - 1, n - 1)`` beyond,
-    NaN outside the block of a row's species and everywhere if the pooled fit failed: such a row, if mixed,
-    still anchors the mobility and the shells.
+    last one. ``Scc0``, ``Scc0_sigma`` and ``Scc0_L`` are ``(rows,)`` for two species and ``(rows, n - 1, n - 1)``
+    beyond, NaN outside the block of a row's species and everywhere if the pooled fit failed: such a row, if
+    mixed, still anchors the mobility and the shells. ``Scc0_L`` is the fitted L: at zero with a rising
+    ``S_cc(k)`` it says that ``Scc0`` is not measured (module docstring).
     """
     names = _species_names(species)
     states = list(states)
@@ -615,8 +665,8 @@ def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.
     m_table = {**shared, "single_phase": eligible,
                "M_k0": np.array([state.M_zero_wavenumber for state in states])}
     shells = max(state.structure.k.size for state in states)
-    target, sigma = (_padded([getattr(state.fit, name) for state in states], (n - 1, n - 1))
-                     for name in ("S_cc0", "sigma"))
+    target, sigma, slope = (_padded([getattr(state.fit, name) for state in states], (n - 1, n - 1))
+                            for name in ("S_cc0", "sigma", "L"))
     s_table = {
         **shared, "anchor_eligible": eligible,
         "k_shells": _padded([state.structure.k for state in states], (shells,)),
@@ -624,6 +674,7 @@ def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.
         "n_modes": _padded([state.structure.n_modes for state in states], (shells,)),
         "Scc0": target[:, 0, 0] if n == 2 else target,
         "Scc0_sigma": sigma[:, 0, 0] if n == 2 else sigma,
+        "Scc0_L": slope[:, 0, 0] if n == 2 else slope,
         "gamma": _padded([state.fit.gamma for state in states], (n - 1,)),
         "Scc0_n_shells": np.array([state.fit.n_shells for state in states]),
         "Scc0_converged": np.array([state.fit.converged for state in states]),

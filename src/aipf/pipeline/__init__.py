@@ -87,9 +87,9 @@ from .anchors import (  # noqa: F401
     time_fifths,
 )
 from .structure_factor import (  # noqa: F401
-    CLASSES,
     POOL_K_RTOL,
     SHELL_RTOL,
+    STATE_CLASSES,
     AnchorProcedure,
     ConcentrationFit,
     ShellStructureFactor,
