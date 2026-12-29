@@ -212,7 +212,7 @@ other keys.
 - **Pressure.** One pair of tables holds the states of one pressure, and no column names it. Write one pair per
   pressure.
 - **Another function has a similar name.** `anchor_table` in `aipf.pipeline.anchors` collects the mobility of a
-  campaign, one row per run. `anchor_tables` writes the two tables of this page, one row per state.
+  campaign, one row per run. `anchor_tables` returns the two tables of this page, one row per state.
 
 ## What is refused or reported
 
@@ -248,7 +248,7 @@ other keys.
 | both | `active` | `(rows, n)` bool | - | the species present |
 | both | `state_class` | `(rows,)` | - | `mixed`, `unsure` or `unstable` |
 | both | `n_runs`, `n_failed_fits` | `(rows,)` | - | the runs of the state, and those whose own fit failed |
-| mobility; structure | `single_phase`; `anchor_eligible` | `(rows,)` bool | - | the state is mixed: the row can anchor |
+| mobility; structure | `single_phase`; `anchor_eligible` | `(rows,)` bool | - | a mixed state: the row can anchor |
 | mobility | `M_k0` | `(rows, n, n)` | 1/(energy x length x time) | the average `M_zero_wavenumber` |
 | structure | `k_shells` | `(rows, shells)` | 1/length | wavenumber of each shell |
 | structure | `n_modes` | `(rows, shells)` | - | number of modes of each shell in one run |
