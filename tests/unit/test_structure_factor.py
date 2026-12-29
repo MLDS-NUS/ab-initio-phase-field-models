@@ -91,6 +91,8 @@ def test_every_setting_is_required():
     ("window_start", math.nan),
     ("lags", (1, 2)),
     ("lags", (1, 2, 2)),
+    ("lags", (4, 2, 1)),
+    ("lags", (1, 4, 2)),
     ("lags", (0, 1, 2)),
     ("lags", (1, 2, 4.0)),
     ("lags", (True, 2, 4)),

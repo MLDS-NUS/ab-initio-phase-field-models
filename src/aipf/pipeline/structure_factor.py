@@ -43,7 +43,7 @@ class AnchorProcedure:
     ``structure_k_max``: the fit of ``S_cc(0)`` reads the shells ``0 < k < structure_k_max``.
     ``mixed_min``, ``unstable_max``, ``agreement``: the bounds on ``gamma_1`` and the fraction of a state's
     runs that must agree (module docstring). ``window_start``: the fraction of a run dropped from its start.
-    ``lags`` (frames), ``min_lag`` (time), ``extrapolation_k_max``: the settings of
+    ``lags`` (frames, strictly increasing), ``min_lag`` (time), ``extrapolation_k_max``: the settings of
     :func:`aipf.pipeline.anchors.run_mobility`. Wavenumbers are in the reciprocal of the box's unit.
     """
 
@@ -82,8 +82,10 @@ class AnchorProcedure:
         lags = tuple(self.lags)
         if any(isinstance(lag, bool) or not isinstance(lag, Integral) or lag < 1 for lag in lags):
             raise ValueError(f"lags={lags!r} are not all whole frame offsets of at least one")
-        if len(set(lags)) != len(lags):
-            raise ValueError(f"lags={lags!r} repeats a lag")
+        if any(later <= lag for lag, later in zip(lags, lags[1:])):
+            raise ValueError(
+                f"lags={lags!r} are not strictly increasing: the lag intercept is fitted from the trace maximum "
+                f"to the end of the list")
         if len(lags) < 3:
             raise ValueError(f"lags={lags!r} has fewer than the three points a line with a residual needs")
         object.__setattr__(self, "lags", tuple(int(lag) for lag in lags))
