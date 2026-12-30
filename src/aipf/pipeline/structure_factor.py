@@ -2,19 +2,25 @@
 
     S_ab(k) = < Re rho_a(k) rho_b(k)* > / V            over the frames of the window and the modes of a shell
     S_cc(k) = Z S(k) Z^T / rho_tot                     ideal mixture: S_id = Z diag(x) Z^T, x (1 - x) for two species
-    S_cc(k) = [A + k^2 L]^-1,   S_cc(0) = A^-1         fitted in S over the shells 0 < k < k_max
+    S_cc(k) = [A + k^2 L]^-1             order 1       fitted in S over the shells 0 < k < k_max,
+    S_cc(k) = [A + k^2 L + k^4 Q]^-1     order 2       S_cc(0) = A^-1
     gamma   = eigenvalues of S_id^(1/2) S_cc(0)^-1 S_id^(1/2), ascending; 1 for an ideal mixture, 0 at a spinodal
 
-``Z`` holds the concentration weights (:func:`aipf.pipeline.anchors.concentration_weights`). The fit has A
-positive definite and L positive semi-definite, and minimises the squares of ``n_s R (S_cc - model) R`` over
-all matrix elements, ``R = S_id^(-1/2)`` and ``n_s`` the modes of the shell, so gamma does not depend on the
-order of the species. The runs of one state are pooled with equal weight before the fit.
+``Z`` holds the concentration weights (:func:`aipf.pipeline.anchors.concentration_weights`). The fit
+minimises the squares of ``n_s R (S_cc - model) R`` over all matrix elements, ``R = S_id^(-1/2)`` and ``n_s`` the
+modes of the shell, so gamma does not depend on the order of the species. The runs of one state are pooled with
+equal weight before the fit.
 
-The domain of the form: ``S_cc(k)`` must be largest at ``k = 0`` and fall with k below ``k_max``, since a positive
-semi-definite L gives no other curve. A mixture that prefers unlike neighbours can have an S_cc(k) that rises from
-``k = 0``. The fit then ends at ``L = 0`` with a flat average: S_cc(0) is too high, gamma too low, and nothing
+Order 1 has A positive definite and L positive semi-definite, so its curve can only fall with k. ``S_cc(k)`` must be
+largest at ``k = 0`` and fall below ``k_max``. A mixture that prefers unlike neighbours can have an S_cc(k) that rises
+from ``k = 0``. The fit then ends at ``L = 0`` with a flat average: S_cc(0) is too high, gamma too low, and nothing
 fails. So L at zero together with a rising curve means that S_cc(0) is not measured. L at zero alone does not: an
 ideal mixture has a flat curve, and about half of its noisy fits end there. Look at S_cc(k) of a new system first.
+
+Order 2 has A positive definite and L and Q symmetric with either sign, so its curve can also rise from ``k = 0``, and
+L at zero says nothing about the fit. Its misfit is never above that of order 1. Two things are new. The best A may
+not be positive definite: S_cc(0) is then infinite, ``gamma_1 = 0``, and the fit is a result, not a failure. And the
+fitted inverse is held positive definite at the shells only: a warning says if it is not between them.
 
 A run is mixed if ``gamma_1 >= mixed_min``, unstable if ``gamma_1 <= unstable_max``, else unsure. A state is
 mixed (unstable) if at least the fraction ``agreement`` of its runs is and none is the opposite, else unsure.
@@ -58,11 +64,23 @@ _START_FLOOR = 1e-3
 #: solver's own limit (100 per parameter) would refuse good fits. This one only ends a solver that is stuck.
 _MAX_EVALUATIONS = 20000
 
+#: The orders of the fitted form (module docstring), each with the number of shells it needs at least.
+_FEWEST_SHELLS = {1: 3, 2: 5}
+
+#: Wavenumbers at which the fitted ``S_cc(k)^-1`` is tested for being positive definite between the shells.
+_POSITIVE_GRID = 400
+
+
+def _check_order(name: str, order) -> None:
+    if isinstance(order, bool) or not isinstance(order, Integral) or order not in _FEWEST_SHELLS:
+        raise ValueError(f"{name}={order!r} is not an order of the fitted S_cc(k)^-1: 1 (up to k^2) or 2 (up to k^4)")
+
 
 @dataclass(frozen=True, kw_only=True)
 class AnchorProcedure:
     """Every number of the anchor measurement, each declared by the caller.
 
+    ``structure_order``: the highest power of ``k^2`` in the fitted ``S_cc(k)^-1``, 1 or 2 (module docstring).
     ``structure_k_max``: the fit of ``S_cc(0)`` reads the shells ``0 < k < structure_k_max``.
     ``mixed_min``, ``unstable_max``, ``agreement``: the bounds on ``gamma_1`` and the fraction of a state's
     runs that must agree (module docstring). ``window_start``: the fraction of a run dropped from its start.
@@ -72,6 +90,7 @@ class AnchorProcedure:
     box's unit.
     """
 
+    structure_order: int
     structure_k_max: float
     mixed_min: float
     unstable_max: float
@@ -82,6 +101,7 @@ class AnchorProcedure:
     extrapolation_k_max: float
 
     def __post_init__(self) -> None:
+        _check_order("structure_order", self.structure_order)
         for name in ("structure_k_max", "mixed_min", "unstable_max", "agreement", "window_start",
                      "min_lag", "extrapolation_k_max"):
             value = getattr(self, name)
@@ -275,10 +295,15 @@ def concentration_structure_factor(sf: ShellStructureFactor, counts) -> tuple[np
 
 @dataclass(frozen=True)
 class ConcentrationFit:
-    """``S_cc(k) = [A + k^2 L]^-1`` fitted to one curve: ``S_cc0 = A^-1`` and ``gamma`` ``(m,)``, ascending.
+    """``S_cc(k) = [A + k^2 L + k^4 Q]^-1`` fitted to one curve: ``S_cc0 = A^-1``, ``gamma`` ``(m,)`` ascending.
 
-    ``n_shells`` is the number of shells fitted. When ``converged`` is False every array is NaN and ``reason``
-    says why; otherwise ``reason`` is empty.
+    ``Q`` is zero in a fit of order 1. ``n_shells`` is the number of shells fitted. ``reason`` says why there is no
+    ``S_cc0``, and is empty if there is one. There are two such cases. The fit failed: ``converged`` is False and every
+    array is NaN. Or, in order 2 only, it converged on an A that is not positive definite, so ``S_cc(0)`` is infinite:
+    ``S_cc0`` and ``sigma`` are NaN, and ``gamma`` has zeros for the eigenvalues that are not positive.
+
+    ``positive`` is whether the fitted ``S_cc(k)^-1`` is positive definite from ``k = 0`` to the last shell fitted.
+    If not, the fitted ``S_cc(k)`` passes through infinity between two shells.
 
     ``sigma`` is the standard error of each element of ``S_cc0`` that a weighted least-squares fit reports. It
     assumes that the noise of a shell goes as ``1 / n_s``, with one factor for all shells taken from the misfit.
@@ -290,19 +315,81 @@ class ConcentrationFit:
     S_cc0: np.ndarray
     A: np.ndarray
     L: np.ndarray
+    Q: np.ndarray
     sigma: np.ndarray
     gamma: np.ndarray
     n_shells: int
     converged: bool
+    positive: bool
     reason: str
 
 
-class _FactoredLeastSquares:
-    """The least-squares problem ``W(k) = [A + k^2 L]^-1`` in a form an unconstrained solver can take.
+class _LeastSquares:
+    """The least-squares problem ``W(k) = [A + k^2 L + ...]^-1`` with ``order + 1`` symmetric matrices.
+
+    The misfit is the lower triangle of ``n_s (W - model)`` with the off-diagonals times ``sqrt(2)``: its squares sum
+    over all matrix elements. A subclass says how the parameters of the solver give the matrices.
+    """
+
+    order: int
+
+    def __init__(self, k, W, n_modes) -> None:
+        self.W = W
+        self.n_modes = n_modes
+        #: What multiplies A, L, ... in the model, shell by shell: ``(order + 1, s)``.
+        self.powers = np.stack([k ** (2 * power) for power in range(self.order + 1)])
+        self.rows, self.cols = np.tril_indices(W.shape[1])
+        self.q = self.rows.size
+        self.weight = n_modes[:, None] * np.where(self.rows == self.cols, 1.0, math.sqrt(2.0))
+        #: ``unit[e]`` has a one at element ``e`` of the lower triangle; ``basis[e]`` is the symmetric matrix of it.
+        self.unit = np.zeros((self.q, *W.shape[1:]))
+        self.unit[np.arange(self.q), self.rows, self.cols] = 1.0
+        self.basis = np.maximum(self.unit, self.unit.transpose(0, 2, 1))
+
+    def matrices(self, parameters) -> np.ndarray:
+        """``(order + 1, m, m)``: A, L and, in order 2, Q."""
+        raise NotImplementedError
+
+    def model(self, parameters) -> np.ndarray:
+        try:
+            return np.linalg.inv(np.einsum("gs,gab->sab", self.powers, self.matrices(parameters)))
+        except np.linalg.LinAlgError:
+            return np.full_like(self.W, np.inf)  # the solver shortens a step that is not finite
+
+    def misfit(self, parameters) -> np.ndarray:
+        """The residual of the data, ``N = s m (m + 1) / 2`` long."""
+        return (self.weight * (self.W - self.model(parameters))[:, self.rows, self.cols]).ravel()
+
+    def matrix_jacobian(self, parameters) -> np.ndarray:
+        """``(N, (order + 1) q)``: the derivative of the misfit by the lower triangles of the matrices themselves."""
+        model = self.model(parameters)[:, None]
+        by_element = (model @ self.basis @ model)[:, :, self.rows, self.cols]
+        out = np.einsum("gs,sen,sn->snge", self.powers, by_element, self.weight)
+        return out.reshape(-1, len(self.powers) * self.q)
+
+    def residual(self, parameters) -> np.ndarray:
+        return self.misfit(parameters)
+
+    def jacobian(self, parameters) -> np.ndarray:
+        return self.matrix_jacobian(parameters)
+
+    def starts(self) -> list[np.ndarray]:
+        raise NotImplementedError
+
+    def solve(self):
+        """The ``scipy`` result of the lowest cost over the starts; ``None`` without a start."""
+        with np.errstate(all="ignore"):  # a trial step may overflow, and is then refused
+            results = [least_squares(self.residual, start, jac=self.jacobian, method="trf", x_scale="jac",
+                                     ftol=1e-13, xtol=1e-13, gtol=1e-13, max_nfev=_MAX_EVALUATIONS)
+                       for start in self.starts()]
+        return min(results, key=lambda result: result.cost, default=None)
+
+
+class _FactoredLeastSquares(_LeastSquares):
+    """Order 1, in a form an unconstrained solver can take.
 
     ``A = C C^T`` and ``L = D D^T`` with C and D lower triangular, so both are positive semi-definite whatever
-    the ``p = m (m + 1)`` parameters, the lower triangle of C and then of D. The residual is the lower triangle
-    of ``n_s (W - model)`` with the off-diagonals times ``sqrt(2)``: its squares sum over all matrix elements.
+    the ``p = m (m + 1)`` parameters, the lower triangle of C and then of D.
 
     A Gauss-Newton solver takes ``J^T J`` for the second derivative of the cost and drops
     ``sum_i r_i Hessian(r_i)``. That fails at the edge of the constraints, where an unstable run ends: if an
@@ -313,19 +400,7 @@ class _FactoredLeastSquares:
     ``J^T r`` exactly as they were, so the minimum is the same and only the path to it is shorter.
     """
 
-    def __init__(self, k, W, n_modes) -> None:
-        m = W.shape[1]
-        self.W = W
-        self.n_modes = n_modes
-        #: What multiplies A and L in the model, shell by shell: ``(2, s)``.
-        self.powers = np.stack([np.ones_like(k), k ** 2])
-        self.rows, self.cols = np.tril_indices(m)
-        self.q = self.rows.size
-        self.weight = n_modes[:, None] * np.where(self.rows == self.cols, 1.0, math.sqrt(2.0))
-        #: ``unit[e]`` is the change of C or D with parameter ``e``, ``basis[e]`` of A or L with its element ``e``.
-        self.unit = np.zeros((self.q, m, m))
-        self.unit[np.arange(self.q), self.rows, self.cols] = 1.0
-        self.basis = np.maximum(self.unit, self.unit.transpose(0, 2, 1))
+    order = 1
 
     def parameters(self, A, L) -> np.ndarray:
         """The parameters of two positive definite matrices; ``LinAlgError`` if one is not."""
@@ -337,22 +412,9 @@ class _FactoredLeastSquares:
         out[:, self.rows, self.cols] = parameters.reshape(2, self.q)
         return out
 
-    def model(self, parameters) -> np.ndarray:
+    def matrices(self, parameters) -> np.ndarray:
         factors = self.factors(parameters)
-        try:
-            return np.linalg.inv(np.einsum("gs,gab->sab", self.powers, factors @ factors.transpose(0, 2, 1)))
-        except np.linalg.LinAlgError:
-            return np.full_like(self.W, np.inf)  # the solver shortens a step that is not finite
-
-    def misfit(self, parameters) -> np.ndarray:
-        """The residual of the data alone, ``N = s m (m + 1) / 2`` long."""
-        return (self.weight * (self.W - self.model(parameters))[:, self.rows, self.cols]).ravel()
-
-    def matrix_jacobian(self, parameters) -> np.ndarray:
-        """``(N, p)``: the derivative of the misfit by the lower triangles of A and of L themselves."""
-        model = self.model(parameters)[:, None]
-        by_element = (model @ self.basis @ model)[:, :, self.rows, self.cols]
-        return np.einsum("gs,sen,sn->snge", self.powers, by_element, self.weight).reshape(-1, 2 * self.q)
+        return factors @ factors.transpose(0, 2, 1)
 
     def chain(self, parameters) -> np.ndarray:
         """``(p, p)``: the derivative of the lower triangles of A and L by the parameters, ``dC C^T + C dC^T``."""
@@ -403,13 +465,45 @@ class _FactoredLeastSquares:
             pass
         return out
 
-    def solve(self):
-        """The ``scipy`` result of the lower cost over the starts; ``None`` without a start."""
-        with np.errstate(all="ignore"):  # a trial step may overflow, and is then refused
-            results = [least_squares(self.residual, start, jac=self.jacobian, method="trf", x_scale="jac",
-                                     ftol=1e-13, xtol=1e-13, gtol=1e-13, max_nfev=_MAX_EVALUATIONS)
-                       for start in self.starts()]
-        return min(results, key=lambda result: result.cost, default=None)
+
+class _FreeLeastSquares(_LeastSquares):
+    """Order 2. The parameters are the lower triangles of A, L and Q themselves, of either sign.
+
+    The model is held positive definite at the shells, and A is not held at all: if the data put the best A beyond the
+    edge, S_cc(0) is infinite, and the caller must see that. ``first`` is ``(2, m, m)``, the matrices of the order 1
+    solution, or ``None``.
+    """
+
+    order = 2
+
+    def __init__(self, k, W, n_modes, first) -> None:
+        super().__init__(k, W, n_modes)
+        self.first = first
+
+    def matrices(self, parameters) -> np.ndarray:
+        return np.einsum("ge,eab->gab", parameters.reshape(3, self.q), self.basis)
+
+    def model(self, parameters) -> np.ndarray:
+        inverse = np.einsum("gs,gab->sab", self.powers, self.matrices(parameters))
+        if not np.all(np.isfinite(inverse)) or not np.linalg.eigvalsh(inverse)[:, 0].min() > 0.0:
+            return np.full_like(self.W, np.inf)  # the solver shortens a step that is not finite
+        return np.linalg.inv(inverse)
+
+    def starts(self) -> list[np.ndarray]:
+        """The solution of order 1 with ``Q = 0``, which bounds the misfit by that of order 1, and ``W^-1`` as a
+        polynomial in ``k^2`` by linear least squares, a shell weighted with ``n_s |W|^2`` (the weight of the fit
+        itself, to first order) or with its root. A start that is not positive definite at every shell is left out."""
+        out = []
+        if self.first is not None:
+            out.append(np.concatenate([self.first[:, self.rows, self.cols].ravel(), np.zeros(self.q)]))
+        try:
+            inverse = np.linalg.inv(self.W)[:, self.rows, self.cols]
+            size = self.n_modes * np.linalg.norm(self.W, axis=(1, 2)) ** 2
+            for weight in (np.sqrt(size)[:, None], size[:, None]):
+                out.append(np.linalg.lstsq(weight * self.powers.T, weight * inverse, rcond=None)[0].ravel())
+        except np.linalg.LinAlgError:
+            pass
+        return [start for start in out if np.all(np.isfinite(self.model(start)))]
 
 
 def _raise_eigenvalues(matrix, floor: float) -> np.ndarray:
@@ -429,14 +523,16 @@ def _has_negative_eigenvalue(matrices) -> np.ndarray:
     return values[..., 0] < -_ROUND_OFF_RTOL * np.abs(values).max(axis=-1)
 
 
-def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFit:
-    """``S_cc(0)`` of one curve by the constrained fit of the module docstring, over the shells ``0 < k < k_max``.
+def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max, order) -> ConcentrationFit:
+    """``S_cc(0)`` of one curve by the fit of the module docstring of this ``order``, over the shells ``0 < k < k_max``.
 
     ``k`` ``(s,)`` ascending, ``S_cc`` ``(s, m, m)`` and ``n_modes`` ``(s,)`` per shell, ``ideal`` ``(m, m)`` the
     ``S_id`` of :func:`concentration_structure_factor`. An ``S_cc`` with a negative eigenvalue at a shell that is
-    fitted is refused. The errors are propagated linearly from A and L (:class:`ConcentrationFit` says what they
-    assume). The fit needs at least three shells; one that fails is returned with ``converged`` False.
+    fitted is refused. The errors are propagated linearly from the fitted matrices (:class:`ConcentrationFit` says
+    what they assume). Order 1 needs at least three shells and order 2 five; a fit that fails is returned with
+    ``converged`` False.
     """
+    _check_order("order", order)
     k, S, number, ideal = (np.asarray(value, dtype=np.float64) for value in (k, S_cc, n_modes, ideal))
     if not isinstance(k_max, Real) or not math.isfinite(k_max) or not k_max > 0.0:
         raise ValueError(f"k_max={k_max!r} is not a finite positive wavenumber")
@@ -470,25 +566,48 @@ def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFi
         raise ValueError(f"S_cc has a negative eigenvalue at k={k[shell]:.6g}: {S[shell].tolist()}")
 
     def failed(reason: str) -> ConcentrationFit:
-        S_cc0, A, L, sigma = (np.full((m, m), np.nan) for _ in range(4))
-        return ConcentrationFit(S_cc0=S_cc0, A=A, L=L, sigma=sigma, gamma=np.full(m, np.nan), n_shells=k.size,
-                                converged=False, reason=reason)
+        S_cc0, A, L, Q, sigma = (np.full((m, m), np.nan) for _ in range(5))
+        return ConcentrationFit(S_cc0=S_cc0, A=A, L=L, Q=Q, sigma=sigma, gamma=np.full(m, np.nan), n_shells=k.size,
+                                converged=False, positive=False, reason=reason)
 
-    if k.size < 3:
-        return failed(f"{k.size} shells lie below k_max={k_max:.6g}, fewer than the three the fit needs")
+    fewest = _FEWEST_SHELLS[order]
+    if k.size < fewest:
+        return failed(f"{k.size} shells lie below k_max={k_max:.6g}, fewer than the {fewest} that a fit of "
+                      f"order {order} needs")
     root = (vectors * np.sqrt(values)) @ vectors.T
     whiten = (vectors / np.sqrt(values)) @ vectors.T
     problem = _FactoredLeastSquares(k, whiten @ S @ whiten, number)
     solution = problem.solve()
+    if order == 2:
+        problem = _FreeLeastSquares(k, problem.W, number, None if solution is None else problem.matrices(solution.x))
+        solution = problem.solve()
     if solution is None:
         return failed("no start could be built: S_cc is singular, or not positive definite, at a shell")
-    C, D = problem.factors(solution.x)
-    gamma = np.linalg.svd(C, compute_uv=False)[::-1] ** 2  # the eigenvalues of C C^T, never negative
+    if order == 1:
+        C, D = problem.factors(solution.x)
+        A, L, Q = whiten @ C @ C.T @ whiten, whiten @ D @ D.T @ whiten, np.zeros((m, m))
+        gamma = np.linalg.svd(C, compute_uv=False)[::-1] ** 2  # the eigenvalues of C C^T, never negative
+        positive = True
+    else:
+        matrices = problem.matrices(solution.x)
+        A, L, Q = whiten @ matrices @ whiten
+        gamma = np.linalg.eigvalsh(matrices[0])
+        grid = np.linspace(0.0, k[-1], _POSITIVE_GRID) ** (2 * np.arange(3)[:, None])
+        positive = bool(np.linalg.eigvalsh(np.einsum("gs,gab->sab", grid, matrices))[:, 0].min() > 0.0)
     if solution.status <= 0:
         return failed(f"the solver stopped before it converged, at the smallest gamma {gamma[0]:.3g}, "
                       f"status {solution.status}: {solution.message}")
-    if not gamma[0] > 0.0:
+    if order == 1 and not gamma[0] > 0.0:
         return failed("A is singular at the minimum: S_cc(0) is infinite")
+    if order == 2:
+        edge = m * np.finfo(np.float64).eps * np.abs(gamma).max()
+        if not gamma[0] > edge:
+            S_cc0, sigma = np.full((m, m), np.nan), np.full((m, m), np.nan)
+            return ConcentrationFit(
+                S_cc0=S_cc0, A=A, L=L, Q=Q, sigma=sigma, gamma=np.where(gamma > edge, gamma, 0.0),
+                n_shells=k.size, converged=True, positive=False,
+                reason=f"S_cc(0) is infinite: the best A has the eigenvalue {gamma[0]:.3g} in units of gamma")
+        C = np.linalg.cholesky(matrices[0])
     with np.errstate(all="ignore"):
         half = np.linalg.solve(C, root)
         S_cc0 = half.T @ half
@@ -500,13 +619,13 @@ def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max) -> ConcentrationFi
         try:
             spread = np.linalg.inv(np.linalg.qr(jacobian / length, mode="r")) / length[:, None]
         except np.linalg.LinAlgError:
-            return failed("the shells do not determine A and L: the errors of the fit are infinite")
+            return failed("the shells do not determine the matrices: the errors of the fit are infinite")
         chi2 = 2.0 * solution.cost / (jacobian.shape[0] - jacobian.shape[1])
         sigma = np.sqrt(chi2 * np.sum(np.einsum("eab,ep->abp", by_element, spread[:problem.q]) ** 2, axis=2))
-    A, L = whiten @ C @ C.T @ whiten, whiten @ D @ D.T @ whiten
-    if not all(np.all(np.isfinite(array)) for array in (S_cc0, A, L, sigma, gamma)):
+    if not all(np.all(np.isfinite(array)) for array in (S_cc0, A, L, Q, sigma, gamma)):
         return failed(f"S_cc(0) or its error is not finite: the smallest gamma is {gamma[0]:.3g}")
-    return ConcentrationFit(S_cc0=S_cc0, A=A, L=L, sigma=sigma, gamma=gamma, n_shells=k.size, converged=True, reason="")
+    return ConcentrationFit(S_cc0=S_cc0, A=A, L=L, Q=Q, sigma=sigma, gamma=gamma, n_shells=k.size, converged=True,
+                            positive=positive, reason="")
 
 
 def run_class(gamma_1: float, procedure: AnchorProcedure) -> str:
@@ -578,9 +697,11 @@ def state_anchor(runs, mobilities, *, counts, temperature: float, procedure: Anc
 
     def fitted(sf: ShellStructureFactor) -> ConcentrationFit:
         S_cc, ideal = concentration_structure_factor(sf, counts)
-        return fit_concentration_zero(sf.k, S_cc, sf.n_modes, ideal=ideal, k_max=procedure.structure_k_max)
+        return fit_concentration_zero(sf.k, S_cc, sf.n_modes, ideal=ideal, k_max=procedure.structure_k_max,
+                                      order=procedure.structure_order)
 
     fits = [fitted(run) for run in runs]
+    mean_fit = fitted(pooled)
     numbers = np.array(counts, dtype=np.float64)
     present = np.ix_(numbers > 0.0, numbers > 0.0)
     for index, mobility in enumerate(mobilities):
@@ -593,6 +714,12 @@ def state_anchor(runs, mobilities, *, counts, temperature: float, procedure: Anc
     if failed:
         _LOG.warning("the S_cc(0) fit failed for %d of %d runs at T=%g with atom numbers %s; they count as unsure. "
                      "The first, run %d: %s", len(failed), len(runs), temperature, numbers.tolist(), *failed[0])
+    # An infinite S_cc(0) is no curve with a gap: it has its own class, unstable.
+    crossing = [index for index, fit in enumerate(fits) if np.all(np.isfinite(fit.S_cc0)) and not fit.positive]
+    if crossing or (np.all(np.isfinite(mean_fit.S_cc0)) and not mean_fit.positive):
+        _LOG.warning("the fitted S_cc(k)^-1 is not positive definite between the shells at T=%g with atom numbers %s, "
+                     "in the fits of runs %s%s: the fitted S_cc(k) is infinite there. Look at S_cc(k)", temperature,
+                     numbers.tolist(), crossing, "" if mean_fit.positive else " and in the fit of their mean")
     mean_mobility = np.mean(mobilities, axis=0)
     symmetric = 0.5 * (mean_mobility + mean_mobility.T)[present]
     if _has_negative_eigenvalue(symmetric):
@@ -603,7 +730,7 @@ def state_anchor(runs, mobilities, *, counts, temperature: float, procedure: Anc
     classes = tuple(run_class(value, procedure) for value in gamma)
     return StateAnchor(
         temperature=float(temperature), counts=numbers, densities=numbers / pooled.volume, structure=pooled,
-        fit=fitted(pooled), run_gamma=gamma, run_classes=classes, failed_runs=failed,
+        fit=mean_fit, run_gamma=gamma, run_classes=classes, failed_runs=failed,
         state=state_class(classes, procedure), M_zero_wavenumber=mean_mobility)
 
 
@@ -633,10 +760,12 @@ def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.
 
     ``species`` names the channels in order. States of every class have a row, and the flags ``single_phase``
     and ``anchor_eligible`` are true for the mixed ones. The tables keep every pooled shell, NaN beyond a row's
-    last one. ``Scc0``, ``Scc0_sigma`` and ``Scc0_L`` are ``(rows,)`` for two species and ``(rows, n - 1, n - 1)``
-    beyond, NaN outside the block of a row's species and everywhere if the pooled fit failed: such a row, if
-    mixed, still anchors the mobility and the shells. ``Scc0_L`` is the fitted L: at zero with a rising
-    ``S_cc(k)`` it says that ``Scc0`` is not measured (module docstring).
+    last one. ``Scc0``, ``Scc0_sigma``, ``Scc0_L`` and ``Scc0_Q`` are ``(rows,)`` for two species and
+    ``(rows, n - 1, n - 1)`` beyond, NaN outside the block of a row's species and everywhere if the pooled fit
+    failed: such a row, if mixed, still anchors the mobility and the shells. If that fit found an infinite S_cc(0),
+    ``Scc0`` and ``Scc0_sigma`` alone are NaN and ``gamma`` starts with 0. ``Scc0_L`` and ``Scc0_Q`` are the fitted L
+    and Q. In order 1 Q is zero, and an L at zero with a rising ``S_cc(k)`` says that ``Scc0`` is not measured
+    (module docstring).
     """
     names = _species_names(species)
     states = list(states)
@@ -646,8 +775,8 @@ def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.
     for row, state in enumerate(states):
         if state.counts.size != n:
             raise ValueError(f"state {row} has {state.counts.size} channels against species={names!r}")
-        if not state.fit.converged:
-            _LOG.warning("row %d (%s, T=%g) has no S_cc(0), its pooled fit failed: %s",
+        if state.fit.reason:
+            _LOG.warning("row %d (%s, T=%g) has no S_cc(0) from its pooled fit: %s",
                          row, state.state, state.temperature, state.fit.reason)
     counts = np.array([state.counts for state in states])
     fractions = counts / counts.sum(axis=1, keepdims=True)
@@ -665,16 +794,14 @@ def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.
     m_table = {**shared, "single_phase": eligible,
                "M_k0": np.array([state.M_zero_wavenumber for state in states])}
     shells = max(state.structure.k.size for state in states)
-    target, sigma, slope = (_padded([getattr(state.fit, name) for state in states], (n - 1, n - 1))
-                            for name in ("S_cc0", "sigma", "L"))
+    fitted = {column: _padded([getattr(state.fit, name) for state in states], (n - 1, n - 1))
+              for column, name in (("Scc0", "S_cc0"), ("Scc0_sigma", "sigma"), ("Scc0_L", "L"), ("Scc0_Q", "Q"))}
     s_table = {
         **shared, "anchor_eligible": eligible,
         "k_shells": _padded([state.structure.k for state in states], (shells,)),
         "S_k": _padded([state.structure.S for state in states], (shells, n, n)),
         "n_modes": _padded([state.structure.n_modes for state in states], (shells,)),
-        "Scc0": target[:, 0, 0] if n == 2 else target,
-        "Scc0_sigma": sigma[:, 0, 0] if n == 2 else sigma,
-        "Scc0_L": slope[:, 0, 0] if n == 2 else slope,
+        **{column: values[:, 0, 0] if n == 2 else values for column, values in fitted.items()},
         "gamma": _padded([state.fit.gamma for state in states], (n - 1,)),
         "Scc0_n_shells": np.array([state.fit.n_shells for state in states]),
         "Scc0_converged": np.array([state.fit.converged for state in states]),

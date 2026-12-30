@@ -23,7 +23,7 @@ from aipf.pipeline.structure_factor import (
     shell_structure_factor,
 )
 
-_SETTINGS = dict(structure_k_max=0.6, mixed_min=0.2, unstable_max=0.05, agreement=0.75,
+_SETTINGS = dict(structure_order=1, structure_k_max=0.6, mixed_min=0.2, unstable_max=0.05, agreement=0.75,
                  window_start=0.5, lags=(1, 2, 4), min_lag=0.1, extrapolation_k_max=0.8)
 
 
@@ -73,6 +73,11 @@ def test_every_setting_is_required():
 
 
 @pytest.mark.parametrize("name, value", [
+    ("structure_order", 0),
+    ("structure_order", 3),
+    ("structure_order", 2.0),
+    ("structure_order", True),
+    ("structure_order", None),
     ("structure_k_max", 0.0),
     ("structure_k_max", -0.6),
     ("structure_k_max", math.nan),

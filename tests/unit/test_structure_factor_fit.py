@@ -1,7 +1,7 @@
-"""``aipf.pipeline.structure_factor``: the constrained fit of ``S_cc(0)``, its error and ``gamma``.
+"""``aipf.pipeline.structure_factor``: the two fits of ``S_cc(0)``, its error and ``gamma``.
 
-Synthetic curves throughout. Two species are held to ``scipy.optimize.curve_fit`` on the Ornstein-Zernike
-form, more species to matrices known in advance and to the symmetries the fit must have.
+Synthetic curves throughout. Two species are held to ``scipy.optimize.curve_fit`` on the same form (order 1 is
+Ornstein-Zernike), more species to matrices known in advance and to the symmetries the fit must have.
 """
 from __future__ import annotations
 
@@ -43,8 +43,9 @@ def _root(matrix) -> np.ndarray:
     return (vectors * np.sqrt(values)) @ vectors.T
 
 
-def _model(k, A, L) -> np.ndarray:
-    return np.linalg.inv(A + k[:, None, None] ** 2 * L)
+def _model(k, A, L, Q=0.0) -> np.ndarray:
+    k2 = k[:, None, None] ** 2
+    return np.linalg.inv(A + k2 * L + k2 ** 2 * Q)
 
 
 def _sampled(rng, S, n_modes, frames: int = 20) -> np.ndarray:
@@ -69,17 +70,33 @@ def _ornstein_zernike(k, S, sigma):
                      bounds=(0.0, np.inf), ftol=1e-14, xtol=1e-14, gtol=1e-14)
 
 
-def _fit(k, S, n_modes, *, ideal=((0.21,),), k_max: float = 10.0):
+def _fit(k, S, n_modes, *, ideal=((0.21,),), k_max: float = 10.0, order: int = 1):
     S = np.asarray(S)
     return fit_concentration_zero(k, S[:, None, None] if S.ndim == 1 else S, n_modes, ideal=np.array(ideal),
-                                  k_max=k_max)
+                                  k_max=k_max, order=order)
+
+
+def _free_matrices(rng, m: int, k):
+    """A positive, L and Q of either sign, with an inverse that stays clearly positive up to the last shell."""
+    top = k[-1] ** 2
+    while True:
+        A = _positive(rng, m, 1.0, 20.0)
+        L, Q = (_positive(rng, m, -1.0, 1.0) * scale for scale in (20.0 / top, 20.0 / top ** 2))
+        grid = np.linspace(0.0, k[-1], 100)[:, None, None] ** 2
+        if np.linalg.eigvalsh(A + grid * L + grid ** 2 * Q).min() > 0.5:
+            return A, L, Q
+
+
+def _misfit(fit, k, S, n_modes, ideal) -> float:
+    whiten = np.linalg.inv(_root(np.array(ideal)))
+    return float(np.sum((n_modes[:, None, None] * (whiten @ (S - _model(k, fit.A, fit.L, fit.Q)) @ whiten)) ** 2))
 
 
 def _assert_failed(fit, m: int, n_shells: int) -> None:
     assert not fit.converged
     assert fit.reason
     assert fit.n_shells == n_shells
-    for name, shape in (("S_cc0", (m, m)), ("A", (m, m)), ("L", (m, m)), ("sigma", (m, m)), ("gamma", (m,))):
+    for name, shape in (*((name, (m, m)) for name in ("S_cc0", "A", "L", "Q", "sigma")), ("gamma", (m,))):
         assert getattr(fit, name).shape == shape
         assert np.all(np.isnan(getattr(fit, name)))
 
@@ -128,8 +145,9 @@ def test_known_matrices_are_recovered(m, rank):
     np.testing.assert_allclose(fit.gamma, np.linalg.eigvalsh(_root(ideal) @ A @ _root(ideal)), rtol=1e-6)
 
 
+@pytest.mark.parametrize("structure_order", [1, 2])
 @pytest.mark.parametrize("counts", [(500, 300, 200), (400, 300, 200, 100)])
-def test_gamma_does_not_depend_on_the_order_of_the_species(counts):
+def test_gamma_does_not_depend_on_the_order_of_the_species(counts, structure_order):
     rng = np.random.default_rng(len(counts))
     n = len(counts)
     k, n_modes = _shells(12)
@@ -140,27 +158,27 @@ def test_gamma_does_not_depend_on_the_order_of_the_species(counts):
         order = list(order)
         sf = ShellStructureFactor(k=k, S=S[:, order][:, :, order], n_modes=n_modes, volume=1.0e4)
         S_cc, ideal = concentration_structure_factor(sf, np.array(counts)[order])
-        fit = fit_concentration_zero(k, S_cc, n_modes, ideal=ideal, k_max=10.0)
+        fit = fit_concentration_zero(k, S_cc, n_modes, ideal=ideal, k_max=10.0, order=structure_order)
         assert fit.converged
         gammas.append(fit.gamma)
     assert np.all(np.diff(gammas[0]) > 0.0)
     np.testing.assert_allclose(gammas, np.broadcast_to(gammas[0], np.shape(gammas)), rtol=1e-6)
 
 
-@pytest.mark.parametrize("m", [2, 3])
-def test_sigma_is_the_linear_error_of_every_element(m):
+@pytest.mark.parametrize("m, order", [(2, 1), (3, 1), (2, 2), (3, 2)])
+def test_sigma_is_the_linear_error_of_every_element(m, order):
     rng = np.random.default_rng(20 + m)
     k, n_modes = _shells(12)
     ideal = _positive(rng, m, 0.05, 0.3)
     S = _sampled(rng, _model(k, _positive(rng, m, 5.0, 30.0), _positive(rng, m, 20.0, 100.0)), n_modes)
-    fit = _fit(k, S, n_modes, ideal=ideal)
+    fit = _fit(k, S, n_modes, ideal=ideal, order=order)
     assert fit.converged
     rows, cols = np.tril_indices(m)
     whiten = np.linalg.inv(_root(ideal))
 
     def matrices(elements):
-        out = np.zeros((2, m, m))
-        out[:, rows, cols] = out[:, cols, rows] = elements.reshape(2, -1)
+        out = np.zeros((order + 1, m, m))
+        out[:, rows, cols] = out[:, cols, rows] = elements.reshape(order + 1, -1)
         return out
 
     def residual(elements):
@@ -169,7 +187,7 @@ def test_sigma_is_the_linear_error_of_every_element(m):
     def limit(elements):
         return np.linalg.inv(matrices(elements)[0]).ravel()
 
-    best = np.concatenate([fit.A[rows, cols], fit.L[rows, cols]])
+    best = np.concatenate([matrix[rows, cols] for matrix in (fit.A, fit.L, fit.Q)[:order + 1]])
     steps = 1e-4 * np.eye(best.size)
     by_residual, by_limit = (np.array([(f(best + h) - f(best - h)) / 2e-4 for h in steps]).T for f in (residual, limit))
     chi2 = np.sum(residual(best) ** 2) / (k.size * rows.size - best.size)
@@ -187,11 +205,93 @@ def test_an_absent_species_gives_the_two_species_fit():
     for block, counts in ((S, (600, 400)), (wide, (600, 0, 400))):
         sf = ShellStructureFactor(k=k, S=block, n_modes=n_modes, volume=1.0e4)
         S_cc, ideal = concentration_structure_factor(sf, counts)
-        fits.append(fit_concentration_zero(k, S_cc, n_modes, ideal=ideal, k_max=10.0))
+        fits.append(fit_concentration_zero(k, S_cc, n_modes, ideal=ideal, k_max=10.0, order=1))
     two, three = fits
     assert two.converged and three.converged
     for name in ("S_cc0", "gamma", "sigma"):
         np.testing.assert_allclose(getattr(three, name), getattr(two, name), rtol=1e-8)
+
+
+# ---------------------------------------------------------------------------
+# order 2: a k^4 term, L and Q of either sign
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("seed", range(20))
+def test_order_two_of_two_species_is_the_scipy_fit(seed):
+    k, S, n_modes = _curve(seed)
+    start = np.polyfit(k ** 2, 1.0 / S, 2, w=n_modes * S ** 2)[::-1]
+    (a, b, c), covariance = curve_fit(lambda k, a, b, c: 1.0 / (a + b * k ** 2 + c * k ** 4), k, S, p0=start,
+                                      sigma=1.0 / n_modes, ftol=1e-14, xtol=1e-14, gtol=1e-14, maxfev=20000)
+    assert a > 0.0
+    fit = _fit(k, S, n_modes, order=2)
+    assert fit.converged and fit.reason == "" and fit.n_shells == 15
+    np.testing.assert_allclose([fit.A, fit.L, fit.Q], [[[a]], [[b]], [[c]]], rtol=1e-4)
+    np.testing.assert_allclose(fit.S_cc0, [[1.0 / a]], rtol=1e-5)
+    np.testing.assert_allclose(fit.sigma, [[math.sqrt(covariance[0, 0]) / a ** 2]], rtol=1e-3)
+    np.testing.assert_allclose(fit.gamma, [0.21 * a], rtol=1e-5)
+
+
+@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("m", [1, 2, 3])
+def test_order_two_recovers_known_matrices_of_either_sign(m, seed):
+    rng = np.random.default_rng(100 * m + seed)
+    k, n_modes = _shells(15)
+    ideal = _positive(rng, m, 0.05, 0.3)
+    A, L, Q = _free_matrices(rng, m, k)
+    fit = _fit(k, _model(k, A, L, Q), n_modes, ideal=ideal, order=2)
+    assert fit.converged and fit.positive
+    for measured, true in ((fit.A, A), (fit.L, L), (fit.Q, Q), (fit.S_cc0, np.linalg.inv(A))):
+        np.testing.assert_allclose(measured, true, rtol=0.0, atol=1e-6 * np.abs(true).max())
+    np.testing.assert_allclose(fit.gamma, np.linalg.eigvalsh(_root(ideal) @ A @ _root(ideal)), rtol=1e-6)
+
+
+@pytest.mark.parametrize("m", [1, 2, 3])
+def test_order_two_never_fits_worse_than_order_one(m):
+    rng = np.random.default_rng(60 + m)
+    k, n_modes = _shells(9)
+    ideal = _positive(rng, m, 0.05, 0.3)
+    for _ in range(10):
+        S = _sampled(rng, _model(k, _positive(rng, m, 1.0, 30.0), _positive(rng, m, 0.0, 100.0)), n_modes)
+        one, two = (_fit(k, S, n_modes, ideal=ideal, order=order) for order in (1, 2))
+        assert one.converged and two.converged and not one.Q.any() and one.positive
+        assert _misfit(two, k, S, n_modes, ideal) <= _misfit(one, k, S, n_modes, ideal) * (1.0 + 1e-9)
+
+
+def test_order_two_follows_a_curve_that_rises_from_zero_wavenumber():
+    k, n_modes = _shells(15)
+    A, L, Q = 1.0 / 0.07, -20.0, 30.0
+    S = 1.0 / (A + L * k ** 2 + Q * k ** 4)
+    assert S[4] > 1.05 * S[0]
+    fit = _fit(k, S, n_modes, order=2)
+    np.testing.assert_allclose([fit.S_cc0[0, 0], fit.L[0, 0], fit.Q[0, 0]], [0.07, L, Q], rtol=1e-5)
+    assert _fit(k, S, n_modes, order=1).S_cc0[0, 0] > 1.05 * 0.07
+
+
+@pytest.mark.parametrize("m", [1, 2, 3])
+def test_an_infinite_limit_is_a_result_of_order_two(m):
+    k, n_modes = _shells(15)
+    turn, _ = np.linalg.qr(np.random.default_rng(m).normal(size=(m, m)))
+    A = turn @ np.diag([-0.1, 5.0, 8.0][:m]) @ turn.T
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fit = _fit(k, _model(k, A, 40.0 * np.eye(m), 10.0 * np.eye(m)), n_modes, ideal=0.21 * np.eye(m), order=2)
+    assert fit.converged and not fit.positive and "infinite" in fit.reason
+    assert np.isnan(fit.S_cc0).all() and np.isnan(fit.sigma).all() and not np.shares_memory(fit.S_cc0, fit.sigma)
+    assert fit.gamma[0] == 0.0
+    np.testing.assert_allclose(fit.gamma[1:], [0.21 * 5.0, 0.21 * 8.0][:m - 1], rtol=1e-6)
+    np.testing.assert_allclose(fit.A, A, rtol=0.0, atol=1e-5)
+
+
+def test_order_two_needs_five_shells():
+    k, S, n_modes = _curve(4)
+    assert _fit(k, S, n_modes, k_max=float(k[5]), order=2).converged
+    fit = _fit(k, S, n_modes, k_max=float(k[4]), order=2)
+    _assert_failed(fit, 1, 4)
+    assert fit.reason.startswith("4 shells ") and "order 2" in fit.reason
+
+
+def test_a_curve_that_is_singular_at_a_shell_has_no_start_in_order_two():
+    k, n_modes = _shells(6)
+    _assert_failed(_fit(k, np.zeros((6, 2, 2)), n_modes, ideal=np.eye(2), order=2), 2, 6)
 
 
 # ---------------------------------------------------------------------------
@@ -308,7 +408,7 @@ def test_too_few_shells_say_so(m):
     fit = _fit(k, S, n_modes, ideal=np.eye(m), k_max=float(k[2]))
     _assert_failed(fit, m, 2)
     assert fit.reason.startswith("2 shells ")
-    arrays = [fit.S_cc0, fit.A, fit.L, fit.sigma, fit.gamma]
+    arrays = [fit.S_cc0, fit.A, fit.L, fit.Q, fit.sigma, fit.gamma]
     assert not any(np.shares_memory(one, other) for one, other in itertools.combinations(arrays, 2))
 
 
@@ -348,13 +448,13 @@ def test_a_curve_without_a_start_says_so():
 def test_bad_input_is_refused():
     k, S, n_modes = _curve(3)
     S = S[:, None, None]
-    good = dict(k=k, S_cc=S, n_modes=n_modes, ideal=np.array([[0.21]]), k_max=10.0)
+    good = dict(k=k, S_cc=S, n_modes=n_modes, ideal=np.array([[0.21]]), k_max=10.0, order=1)
 
     def refused(match, **changed):
         call = {**good, **changed}
         with pytest.raises(ValueError, match=match):
             fit_concentration_zero(call["k"], call["S_cc"], call["n_modes"], ideal=call["ideal"],
-                                   k_max=call["k_max"])
+                                   k_max=call["k_max"], order=call["order"])
 
     holed = S.copy()
     holed[5] = np.nan
@@ -370,6 +470,8 @@ def test_bad_input_is_refused():
     refused("^S_cc ", S_cc=S[:, 0, 0])
     refused("^k_max=", k_max=np.nan)
     refused("^k_max=", k_max=np.inf)
+    for order in (0, 3, 2.0, True, None):
+        refused("^order=", order=order)
     refused("^k=", k=np.where(np.arange(k.size) == 3, np.nan, k))
     refused("^k=", k=k[::-1])
 

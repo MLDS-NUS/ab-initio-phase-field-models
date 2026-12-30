@@ -36,14 +36,14 @@ _N_MODES = np.array([6, 12, 8, 6, 24, 24, 12, 30, 24, 24])
 
 
 def _procedure(**changed) -> AnchorProcedure:
-    settings = dict(structure_k_max=0.5, mixed_min=0.15, unstable_max=0.05, agreement=0.8, window_start=0.5,
-                    lags=(1, 2, 3), min_lag=0.0, extrapolation_k_max=1.0)
+    settings = dict(structure_order=1, structure_k_max=0.5, mixed_min=0.15, unstable_max=0.05, agreement=0.8,
+                    window_start=0.5, lags=(1, 2, 3), min_lag=0.0, extrapolation_k_max=1.0)
     return AnchorProcedure(**{**settings, **changed})
 
 
 def _run(counts, gamma: float, *, n_shells: int = 8, volume: float = 1000.0,
-         stiffness: float = 20.0) -> ShellStructureFactor:
-    """``S_ab(k)`` whose concentration block is ``[gamma S_id^-1 + k^2 L]^-1``, so that every gamma is ``gamma``.
+         stiffness: float = 20.0, quartic: float = 0.0) -> ShellStructureFactor:
+    """``S_ab(k)`` whose concentration block is ``[gamma S_id^-1 + k^2 L + k^4 Q]^-1``, so every gamma is ``gamma``.
 
     The columns ``e_i - e_last`` over the independent species are dual to the concentration weights, and the
     fractions themselves are orthogonal to them: they carry the fluctuation of the total number.
@@ -54,8 +54,8 @@ def _run(counts, gamma: float, *, n_shells: int = 8, volume: float = 1000.0,
     independent = x[present[:-1]]
     ideal = np.diag(independent) - np.outer(independent, independent)
     k = 0.2 * np.sqrt(np.arange(1.0, n_shells + 1.0))
-    L = stiffness * (np.eye(m) + 0.2)
-    block = np.linalg.inv(gamma * np.linalg.inv(ideal) + k[:, None, None] ** 2 * L)
+    k2 = k[:, None, None] ** 2
+    block = np.linalg.inv(gamma * np.linalg.inv(ideal) + (stiffness * k2 + quartic * k2 ** 2) * (np.eye(m) + 0.2))
     dual = np.zeros((x.size, m))
     dual[present[:-1], np.arange(m)] = 1.0
     dual[present[-1]] = -1.0
@@ -78,15 +78,15 @@ def _state(counts, gammas, *, temperature: float = 1000.0, procedure=None, **run
 
 def _fit(sf, counts):
     S_cc, ideal = concentration_structure_factor(sf, counts)
-    return fit_concentration_zero(sf.k, S_cc, sf.n_modes, ideal=ideal, k_max=_procedure().structure_k_max)
+    return fit_concentration_zero(sf.k, S_cc, sf.n_modes, ideal=ideal, k_max=_procedure().structure_k_max, order=1)
 
 
 def _fail_on(monkeypatch, sf, counts) -> None:
     """Let the fit of the curve of ``sf`` fail as a real one does, with too few shells; every other fit is real."""
     curve, _ = concentration_structure_factor(sf, counts)
 
-    def fit(k, S_cc, n_modes, *, ideal, k_max):
-        return fit_concentration_zero(k, S_cc, n_modes, ideal=ideal,
+    def fit(k, S_cc, n_modes, *, ideal, k_max, order):
+        return fit_concentration_zero(k, S_cc, n_modes, ideal=ideal, order=order,
                                       k_max=1e-3 if np.array_equal(S_cc, curve) else k_max)
 
     monkeypatch.setattr(structure_factor, "fit_concentration_zero", fit)
@@ -397,7 +397,7 @@ def test_three_species_tables_load(tmp_path, absent):
     for name in ("S_k", "n_modes"):
         padded = np.isnan(s_table[name].reshape(3, 10, -1)).all(axis=2)
         np.testing.assert_array_equal(padded, np.isnan(s_table["k_shells"]))
-    for name in ("Scc0", "Scc0_sigma", "Scc0_L"):
+    for name in ("Scc0", "Scc0_sigma", "Scc0_L", "Scc0_Q"):
         np.testing.assert_array_equal(np.isfinite(s_table[name][2]), [[True, False], [False, False]])
     np.testing.assert_array_equal(np.isfinite(s_table["gamma"]), [[True, True], [True, True], [True, False]])
     np.testing.assert_array_equal(s_table["active"], [[True] * 3, [True] * 3, np.arange(3) != absent])
@@ -421,7 +421,7 @@ def test_a_failed_pooled_fit_keeps_the_row_and_says_so(monkeypatch, caplog, tmp_
         _, s_table = anchor_tables([good, failed], species)
     message, = [record.getMessage() for record in caplog.records]
     assert "row 1" in message and "1350" in message and failed.fit.reason in message
-    for name in ("Scc0", "Scc0_sigma", "Scc0_L", "gamma"):
+    for name in ("Scc0", "Scc0_sigma", "Scc0_L", "Scc0_Q", "gamma"):
         assert np.isfinite(s_table[name][0]).all() and np.isnan(s_table[name][1]).all()
     np.testing.assert_array_equal(s_table["Scc0_converged"], [True, False])
     np.testing.assert_array_equal(s_table["Scc0_n_shells"], [good.fit.n_shells, 0])
@@ -432,6 +432,64 @@ def test_a_failed_pooled_fit_keeps_the_row_and_says_so(monkeypatch, caplog, tmp_
     _close(loaded.mobility_target[1], failed.M_zero_wavenumber)
     _assert_shells(loaded, 1, failed)
     _close(loaded.bulk_T, [1500.0])
+
+
+@pytest.mark.parametrize("counts, species", [((300, 200), ("A", "B")), ((200, 100, 200), ("A", "B", "C"))])
+def test_order_two_fills_both_slopes_of_the_structure_table(counts, species):
+    procedure = _procedure(structure_order=2)
+    states = [_state(counts, (0.4,), procedure=procedure, stiffness=stiffness, quartic=quartic)
+              for stiffness, quartic in ((20.0, -15.0), (-2.0, 30.0))]
+    _, s_table = anchor_tables(states, species)
+    m = len(counts) - 1
+    for column, values in (("Scc0_L", (20.0, -2.0)), ("Scc0_Q", (-15.0, 30.0))):
+        expected = np.reshape([value * (np.eye(m) + 0.2) for value in values], s_table["Scc0"].shape)
+        np.testing.assert_allclose(s_table[column], expected, rtol=1e-5)
+    np.testing.assert_allclose(s_table["gamma"], 0.4, rtol=1e-6)
+
+
+@pytest.mark.parametrize("counts, species", [((300, 200), ("A", "B")), ((200, 100, 200), ("A", "B", "C"))])
+def test_a_run_with_an_infinite_limit_is_unstable_and_has_not_failed(caplog, counts, species):
+    with caplog.at_level(logging.WARNING):
+        state = _state(counts, (-0.05, -0.02), procedure=_procedure(structure_order=2))
+    assert caplog.records == []
+    assert state.run_classes == ("unstable", "unstable") and state.state == "unstable" and state.failed_runs == ()
+    np.testing.assert_array_equal(state.run_gamma, [0.0, 0.0])
+    with caplog.at_level(logging.WARNING):
+        _, s_table = anchor_tables([state], species)
+    message, = [record.getMessage() for record in caplog.records]
+    assert "row 0" in message and "infinite" in message
+    assert np.isnan(s_table["Scc0"]).all() and np.isnan(s_table["Scc0_sigma"]).all()
+    assert np.isfinite(s_table["Scc0_L"]).all() and np.isfinite(s_table["Scc0_Q"]).all()
+    assert s_table["gamma"][0, 0] == 0.0 and s_table["Scc0_converged"].all() and not s_table["n_failed_fits"].any()
+
+
+def test_a_mixed_state_whose_mean_has_an_infinite_limit_does_not_anchor_the_bulk(monkeypatch, tmp_path):
+    counts, procedure = (300, 200), _procedure(structure_order=2)
+    good = _state(counts, (0.4,), temperature=1500.0, procedure=procedure)
+    mean, _ = concentration_structure_factor(pool_structure_factors([_run(counts, 0.3), _run(counts, 0.5)]), counts)
+    beyond, _ = concentration_structure_factor(_run(counts, -0.05), counts)
+    monkeypatch.setattr(structure_factor, "fit_concentration_zero", lambda k, S_cc, n_modes, **settings: (
+        fit_concentration_zero(k, beyond if np.array_equal(S_cc, mean) else S_cc, n_modes, **settings)))
+    state = _state(counts, (0.3, 0.5), temperature=1350.0, procedure=procedure)
+    assert state.eligible and state.fit.converged and np.isnan(state.fit.S_cc0).all()
+    assert _load(tmp_path, [good, state], ("A", "B"), x_channel=1).rows() == {
+        "anchor_M": 2, "anchor_S": 2, "anchor_bulk": 1, "anchor_P": 1}
+
+
+def test_a_fit_that_crosses_infinity_between_the_shells_is_reported(caplog):
+    # The inverse is 0.2 (n^2 - 7 n + 12.05) at k^2 = 0.04 n: positive at every whole n and negative at n = 3.5.
+    counts, crossing = (300, 200), dict(stiffness=-1.4 / 0.048, quartic=0.2 / 0.00192)
+    gamma = 0.24 * 0.2 * 12.05
+    with caplog.at_level(logging.WARNING):
+        state = _state(counts, (gamma,), temperature=1350.0, procedure=_procedure(structure_order=2), **crossing)
+    message, = [record.getMessage() for record in caplog.records]
+    assert "not positive definite between the shells" in message and "1350" in message
+    assert "[0] and in the fit of their mean" in message
+    assert state.fit.converged and not state.fit.positive and state.fit.gamma[0] == pytest.approx(gamma, rel=1e-5)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert _state(counts, (0.4,), procedure=_procedure(structure_order=2)).fit.positive
+    assert caplog.records == []
 
 
 @pytest.mark.parametrize("n, x_channel", [(2, 0), (2, 1), (3, None), (4, None)])
@@ -454,10 +512,11 @@ def test_the_columns_name_what_the_tables_hold(n, x_channel):
               *(f"{kind}_{name}" for kind in ("x", "rho") for name in species)}
     assert set(m_table) == shared | {"single_phase", "M_k0"}
     assert set(s_table) == shared | {"anchor_eligible", "k_shells", "S_k", "n_modes", "Scc0", "Scc0_sigma", "Scc0_L",
-                                     "gamma", "Scc0_n_shells", "Scc0_converged"}
+                                     "Scc0_Q", "gamma", "Scc0_n_shells", "Scc0_converged"}
     block = (2,) if n == 2 else (2, n - 1, n - 1)
     assert m_table["M_k0"].shape == (2, n, n) and s_table["S_k"].shape == (2, 8, n, n)
     assert s_table["Scc0"].shape == s_table["Scc0_sigma"].shape == s_table["Scc0_L"].shape == block
+    assert s_table["Scc0_Q"].shape == block and not s_table["Scc0_Q"].any()                   # a fit of order 1
     assert s_table["gamma"].shape == (2, n - 1) and s_table["active"].shape == (2, n)
     assert s_table["n_modes"].dtype == np.float64
     np.testing.assert_allclose([s_table[f"x_{name}"][0] for name in species], np.array(counts) / sum(counts))
