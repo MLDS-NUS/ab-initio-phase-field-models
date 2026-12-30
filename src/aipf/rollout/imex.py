@@ -381,6 +381,36 @@ def _full_grid(rho_hat0: torch.Tensor, what: str, ndim: int = 3, declared=None) 
     return Gx, Gy, 2 * (Gzr - 1)
 
 
+def _check_keep_modes(keep_modes, rho_hat0: torch.Tensor, model) -> Optional[torch.Tensor]:
+    """``keep_modes``, a bool mask of the half spectrum, on the state's device; ``None`` when it keeps every mode.
+    Refused: another dtype or shape, a mask without ``k = 0``, or one that keeps a mode and not its complex conjugate
+    where the half spectrum holds both (``k_last = 0``, and the Nyquist plane of an even last axis)."""
+    if keep_modes is None:
+        return None
+    if not isinstance(keep_modes, torch.Tensor) or keep_modes.dtype != torch.bool:
+        got = keep_modes.dtype if isinstance(keep_modes, torch.Tensor) else type(keep_modes).__name__
+        raise TypeError(f"keep_modes must be a bool tensor (True: the mode is kept), got {got}")
+    half = tuple(rho_hat0.shape[2:])
+    if tuple(keep_modes.shape) != half:
+        raise ValueError(f"keep_modes must have the half spectrum's shape {half}, got {tuple(keep_modes.shape)}")
+    if not bool(keep_modes[(0,) * len(half)]):
+        raise ValueError("keep_modes must keep k = 0, the conserved mean density")
+    last = _full_grid(rho_hat0[:1], "keep_modes", len(half), getattr(getattr(model, "ops", None), "grid", None))[-1]
+    full_axes = tuple(range(len(half) - 1))
+    for j in (0,) if last % 2 else (0, last // 2):
+        plane = keep_modes[..., j]
+        conjugate = plane.flip(full_axes).roll((1,) * len(full_axes), full_axes)      # index i -> -i mod G
+        if not torch.equal(plane, conjugate):
+            raise ValueError(f"keep_modes keeps a mode and not its complex conjugate, at index {j} of the last axis; "
+                             f"the kept modes would not be those of a real density")
+    return None if bool(keep_modes.all()) else keep_modes.to(rho_hat0.device)
+
+
+def _keep_only(rho_hat: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    """``rho_hat`` with the modes outside the mask ``keep`` set to zero and the others untouched."""
+    return rho_hat.masked_fill(~keep, 0.0)
+
+
 def _check_fields(rho_hat0: torch.Tensor, kbt_field, v_ext, real: torch.dtype, model, device=None) -> tuple:
     """``(kbt_t, V)``: ``kbt_field`` and ``v_ext`` as tensors in the run's real dtype ``real`` on ``device``
     (default: the state's; ``None`` where not given), checked as :func:`rollout_imex` checks them: one field
@@ -651,7 +681,8 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
                  stabiliser_log: Optional[list] = None,
                  stabiliser_hessian: Optional[str] = None,
                  bound_present: Optional[torch.Tensor] = None,
-                 bound_block_factor: bool = False) -> torch.Tensor:
+                 bound_block_factor: bool = False,
+                 keep_modes: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Advance one field ``rho_hat0`` ``(1, n, Gx, Gy, Gzr)`` in box ``(3,)`` at scalar ``T``; returns the
     saved states ``(n_saved, n, Gx, Gy, Gzr)`` on the CPU. ``noise=None`` is deterministic; otherwise a
     dict with ``kBT_noise``, ``noise_scale``, ``noise_mode``, ``sigma_noise``, ``noise_eval``,
@@ -689,7 +720,10 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
     ``M_s = bound_margin * B``, ``B = S^1/2 M(rho_bar) S^1/2`` with ``S`` that ratio for a present species and ``r``
     for an absent one, whose small mean makes ``r`` large. ``B`` alone does not bound every cell's mobility.
     ``bound_block_factor=True`` multiplies it by the smallest number ``>= 1`` with which it does. The log then has
-    ``r_present``, ``r_block`` (that number, also when it is not applied) and ``block_factor``."""
+    ``r_present``, ``r_block`` (that number, also when it is not applied) and ``block_factor``.
+
+    ``keep_modes``, a bool mask of the half spectrum ``rho_hat0.shape[2:]`` with ``k = 0`` in it: after every step the
+    modes outside it are set to zero, before the state projection. The start state is not changed."""
     _require_pair_kernel(model)
     stabiliser_hessian = _check_stabiliser_hessian(stabiliser_hessian)
     hook = _stabilizer_hook(model, m_stab)
@@ -721,6 +755,7 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
     rho_hat = rho_hat0.clone()
     n = rho_hat.shape[1]
     present = _check_bound_present(bound_present, bound_block_factor, m_stab, n, 1, device)
+    keep = _check_keep_modes(keep_modes, rho_hat0, model)
     rho_bar = _mean_density(rho_hat0, ndim)
     kBT = kB * float(T)
     t_kw = {"dtype": real} if fp64 else {}
@@ -740,7 +775,7 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
                     ndim=ndim, depth=depth, real=real, cplx=cplx,
                     bound_margin=bound_margin, refresh_every=refresh_every,
                     stabiliser_log=stabiliser_log, stabiliser_hessian=stabiliser_hessian,
-                    bound_blocks=None if present is None else (present[0], bound_block_factor))
+                    bound_blocks=None if present is None else (present[0], bound_block_factor), keep=keep)
 
 
 def _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
@@ -807,7 +842,7 @@ def _run(model, rho_hat, boxes, T_t, kBT, rho_bar, n, dt, n_steps, save_every,
          cplx: torch.dtype = torch.complex64, bound_margin: Optional[float] = None,
          refresh_every: Optional[int] = None,
          stabiliser_log: Optional[list] = None, stabiliser_hessian: Optional[str] = None,
-         bound_blocks: Optional[tuple] = None) -> torch.Tensor:
+         bound_blocks: Optional[tuple] = None, keep: Optional[torch.Tensor] = None) -> torch.Tensor:
     device = rho_hat.device
     # float64: every buffer float64, the mode indices exact integers; float32: the set it always was.
     ops = _scheme_ops(model, rho_hat, n, ndim, real, device)
@@ -880,6 +915,8 @@ def _run(model, rho_hat, boxes, T_t, kBT, rho_bar, n, dt, n_steps, save_every,
             rhs = rh + dt * Fh + MH @ rh + dt * nh
         rho_hat = (A_inv @ rhs).squeeze(-1).permute(*to_second)
         rho_hat = hermitianize(rho_hat, ops)
+        if keep is not None:
+            rho_hat = _keep_only(rho_hat, keep)
         rho_hat = _project(rho_hat, ops, state_proj, state_clamp, domain,
                            mass_restore)
         if step % save_every == 0 or step == n_steps:

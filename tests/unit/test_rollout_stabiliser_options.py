@@ -3,7 +3,9 @@
 
 ``stabiliser_hessian``: the ``H`` of ``A = I + dt k^2 M_s H`` without its negative eigenvalues, so that no eigenvalue of
 ``A`` can approach zero. ``bound_present``: a ratio of its own for the species that are present, so that an absent one
-does not slow them down, and ``bound_block_factor``, the number that makes it a bound again. Off, every option is today's code path; on a state it has no work on, it changes no bit."""
+does not slow them down, and ``bound_block_factor``, the number that makes it a bound again. ``keep_modes`` and
+``state_floor``: the modes and the lowest density kept after every step. On a state where an option has nothing to do
+it changes no bit."""
 from __future__ import annotations
 
 import math
@@ -16,6 +18,7 @@ import torch
 from aipf.rollout import rollout_imex, rollout_imex_diff
 from aipf.rollout import imex, imex_diff
 from aipf.rollout.imex import _bound_stabiliser, psd_correction
+from aipf.solve import project_state
 from test_rollout_imex_diff import (BOXES, CUDA, GRIDS, KB, SCHEME, _box, _close, _model, _problem, _share_hessian,
                                     _start, _worst_error)
 from toy_ndim_model import NdimToyModel
@@ -490,3 +493,240 @@ def test_a_wrong_mask_is_refused(kw, error, message):
         rollout_imex(model, _start(model), _box(2), 1.0, 0.02, 1, **kw, **SCHEME)
     with pytest.raises(error, match=message):
         rollout_imex_diff(model, _start(model, 2), _box(2).expand(2, 2), 1.0, 0.02, 1, kB=KB, **kw)
+
+
+# ---------------------------------------------------------------------------
+# keep_modes and state_floor
+# ---------------------------------------------------------------------------
+
+FLOOR = 0.3                                     # the start states of _start reach 0.25 to 0.26
+HEADROOM = {**SCHEME, "state_clamp": FLOOR, "mass_restore": "headroom"}
+
+
+def _disc(model, ndim, k_max=None, device="cpu"):
+    """The modes with ``|k| <= k_max`` in the reference box, as the documentation builds them."""
+    keep = model.ops.band_mask(_box(ndim, False)[None].to(device), k_max or {2: 1.7, 3: 2.0}[ndim])[0, 0]
+    keep[(0,) * ndim] = True
+    assert 5 < int(keep.sum()) < 0.6 * keep.numel()
+    return keep
+
+
+@pytest.mark.parametrize("fp64", [False, True])
+@pytest.mark.parametrize("ndim, n", [(2, 2), (2, 6), (3, 3)])
+def test_one_step_keeps_the_modes_of_the_mask_and_no_other(ndim, n, fp64):
+    model = _model(ndim, n, fp64)
+    h, box, keep = _start(model, fp64=fp64), _box(ndim, fp64), _disc(model, ndim)
+    for run in (lambda **kw: rollout_imex(model, h, box, 1.1, 0.02, 1, m_stab="bound", **SCHEME, **kw)[:, None],
+                lambda **kw: rollout_imex_diff(model, h, box[None], 1.1, 0.02, 1, kB=KB, m_stab="bound", **kw).states):
+        with torch.no_grad():
+            free, kept = run(), run(keep_modes=keep)
+        assert torch.equal(kept[0], h) and torch.equal(free[0], h)                     # the start state is as given
+        assert torch.equal(kept[1][..., keep], free[1][..., keep])
+        assert not kept[1][..., ~keep].any() and free[1][..., ~keep].abs().max() > 1e-4
+
+
+@pytest.mark.parametrize("fp64", [False, True])
+def test_a_mask_of_every_mode_changes_no_bit(fp64):
+    model = _model(2, 3, fp64)
+    h, box = _start(model, fp64=fp64), _box(2, fp64)
+    every = torch.ones(h.shape[2:], dtype=torch.bool)
+    kw = dict(m_stab="bound", refresh_every=2)
+    with torch.no_grad():
+        assert torch.equal(rollout_imex(model, h, box, 1.1, 0.02, 5, keep_modes=every, **kw, **SCHEME),
+                           rollout_imex(model, h, box, 1.1, 0.02, 5, **kw, **SCHEME))
+        assert torch.equal(
+            rollout_imex_diff(model, h, box[None], 1.1, 0.02, 5, kB=KB, keep_modes=every, **kw).states,
+            rollout_imex_diff(model, h, box[None], 1.1, 0.02, 5, kB=KB, **kw).states)
+
+
+@pytest.mark.parametrize("device", ["cpu", CUDA])
+@pytest.mark.parametrize("fp64", [False, True])
+@pytest.mark.parametrize("ndim, n", [(2, 2), (2, 6), (3, 3)])
+def test_one_row_with_mask_and_floor_is_rollout_imex_bit_for_bit(ndim, n, fp64, device, monkeypatch):
+    if device == "cuda":
+        _share_hessian(monkeypatch)
+    model = _model(ndim, n, fp64, device)
+    h, box = _start(model, fp64=fp64, device=device), _box(ndim, fp64)
+    keep, seen, high = _disc(model, ndim, device=device), [], 0.39      # the kept modes alone reach below this one
+    for mask, floor in [(keep, 0.0), (None, high), (keep, high)]:
+        want = rollout_imex(model, h, box, 1.1, 0.003, 5, m_stab="bound", refresh_every=2, keep_modes=mask,
+                            **{**HEADROOM, "state_clamp": floor})
+        for grad, checkpoint in [(False, False), (True, False), (True, True)]:
+            with torch.set_grad_enabled(grad):
+                got = rollout_imex_diff(model, h, box[None], 1.1, 0.003, 5, kB=KB, m_stab="bound", refresh_every=2,
+                                        keep_modes=mask, state_floor=floor, checkpoint=checkpoint)
+            assert torch.equal(got.states[:, 0].detach().cpu(), want), (mask is not None, floor, grad, checkpoint)
+        seen.append(want)
+    with torch.no_grad():
+        plain = rollout_imex(model, h, box, 1.1, 0.003, 5, m_stab="bound", refresh_every=2, **SCHEME)
+    for a, b in [(seen[0], plain), (seen[1], plain), (seen[2], seen[0]), (seen[2], seen[1])]:
+        assert float((a[1:] - b[1:]).abs().max()) > 1e-4                # both act, alone and together
+
+
+def test_the_floor_touches_only_the_rows_below_it():
+    model = _model(2, 3)
+    h = torch.cat([_start(model, seed=i, amplitude=a) for i, a in enumerate((0.05, 0.15, 0.05))])
+    kw = dict(kB=KB, m_stab="bound", refresh_every=1)
+    with torch.no_grad():
+        free = rollout_imex_diff(model, h, _box(2).expand(3, 2), 1.1, 0.003, 4, **kw).states
+        held = rollout_imex_diff(model, h, _box(2).expand(3, 2), 1.1, 0.003, 4, state_floor=FLOOR, **kw).states
+    assert torch.equal(held[:, [0, 2]], free[:, [0, 2]])
+    lowest = torch.stack([torch.fft.irfft2(s[1:, 1] * 120, s=GRIDS[2]).amin((-1, -2)).amin(-1) for s in (free, held)])
+    assert lowest[0, 0] < FLOOR - 0.01 and lowest[1].min() > FLOOR - 1e-3
+    assert torch.equal(held[..., 0, 0], free[..., 0, 0])                               # every mean, in every row
+
+
+def test_the_floor_holds_for_the_density_the_next_step_reads():
+    """With a density scale ``s``, the state after step ``i`` is projected as ``s_{i+1}`` times itself."""
+    model, steps = _model(2, 2), 4
+    h, keep = _start(model, 2), _disc(_model(2, 2), 2)
+    s = torch.tensor([[1.0, 1.1, 0.9, 1.05, 0.8], [0.9, 0.9, 1.0, 1.2, 0.7]], dtype=torch.float64)
+    kw = dict(kB=KB, m_stab="bound", refresh_every=1)
+    boxes = _box(2).expand(2, 2)
+    with torch.no_grad():
+        got = rollout_imex_diff(model, h, boxes, 1.1, 0.003, steps, density_scale=s, state_floor=FLOOR,
+                                keep_modes=keep, **kw)
+        state = h
+        for i in range(steps):
+            out = rollout_imex_diff(model, state, boxes, 1.1, 0.003, 1, density_scale=s[:, i:i + 1], **kw).states[-1]
+            out = torch.where(keep, out, torch.zeros_like(out))
+            ahead = s[:, i + 1].view(2, 1, 1, 1)
+            out = torch.cat([project_state(ahead[b] * out[b:b + 1], model.ops, FLOOR, state_proj="floor") / ahead[b]
+                             for b in range(2)])
+            _close(got.states[i + 1], out, 1e-12)
+            assert torch.equal(got.states[i + 1][..., 0, 0], h[..., 0, 0])
+            state = got.states[i + 1]
+
+
+@pytest.mark.parametrize("how", ["mask", "floor", "both"])
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_the_gradient_with_a_mask_and_a_floor(ndim, how):
+    model, h, loss = _problem(ndim, 2)
+    s = 1.0 + 0.1 * torch.rand(2, 5, dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    more = {}
+    if how != "floor":
+        more["keep_modes"] = _disc(model, ndim)
+    if how != "mask":
+        more.update(state_floor=0.38, density_scale=s)
+        with torch.no_grad():                                                          # it acts in the last step too
+            free, held = (loss(h, **{**more, "state_floor": f})[1].states for f in (0.0001, 0.38))
+        assert ((held[1:] - free[1:]).abs().amax((-1, -2, *range(2, ndim + 1))) > 1e-5).all()
+    errors = _worst_error(model, h, loss, **more)
+    assert max(errors.values()) < 1e-6, errors
+    grads = []
+    for checkpoint in (False, True):
+        start = h.clone().requires_grad_(True)
+        model.zero_grad()
+        loss(start, checkpoint=checkpoint, **more)[0].backward()
+        grads.append([start.grad, *(p.grad.clone() for p in model.parameters() if p.grad is not None)])
+    for a, b in zip(*grads):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("fp64", [False, True])
+@pytest.mark.parametrize("m_stab, floor, masked", [("mean", 0.0, False), ("mean", 1e-6, True), ("bound", 1e-6, True)])
+def test_a_species_of_exactly_zero_density_gives_a_finite_gradient(m_stab, floor, masked, fp64):
+    """With ``"mean"`` it stays exactly zero, and the mobility's ``sqrt(rho)`` is differentiated there in every step.
+    Its parameters' gradient is that of a species of nearly zero density."""
+    model = _model(2, 3, fp64)
+    kw = dict(kB=KB, m_stab=m_stab, refresh_every=1, state_floor=floor, keep_modes=_disc(model, 2) if masked else None)
+    if m_stab == "bound":
+        kw["bound_present"] = torch.tensor([[True, False, True], [True, True, True]])
+    grads = []
+    for mean in (0.0, 1e-12):
+        h = _start(model, 2, fp64=fp64)
+        h[0, 1] = 0.0
+        h[0, 1, 0, 0] = mean
+        start = h.requires_grad_(True)
+        model.zero_grad()
+        out = rollout_imex_diff(model, start, _box(2, fp64).expand(2, 2), 1.1, 0.003, 4, **kw)
+        assert not out.fail_kind.any() and torch.isfinite(out.states.detach()).all()
+        out.states.abs().square().sum().backward()
+        assert torch.isfinite(start.grad).all() and float(start.grad.abs().max()) > 0.0
+        grads.append(torch.cat([p.grad.flatten().clone() for p in model.parameters() if p.grad is not None]))
+    assert torch.isfinite(grads[0]).all()
+    if m_stab == "mean":
+        _close(grads[0], grads[1], 1e-3)
+
+
+def test_a_failed_row_never_reaches_the_projection(monkeypatch):
+    model = _model(2, 2)
+    h = _start(model, 2)
+    real_step, real_projection, seen = imex_diff._Scheme.advance, imex_diff.project_state, []
+
+    def advance(self, u, *args):
+        out = real_step(self, u, *args)
+        return out if len(u) == 1 else torch.cat([out[:1], out[1:] * float("inf")])    # row 1 fails in the first step
+
+    def projection(rho_hat, *args, **kw):
+        seen.append(bool(torch.isfinite(rho_hat).all()))
+        return real_projection(rho_hat, *args, **kw)
+
+    monkeypatch.setattr(imex_diff._Scheme, "advance", advance)
+    monkeypatch.setattr(imex_diff, "project_state", projection)
+    out = rollout_imex_diff(model, h, _box(2).expand(2, 2), 1.1, 0.003, 3, kB=KB, m_stab="mean", state_floor=0.39,
+                            keep_modes=_disc(model, 2))
+    assert out.steps_ok.tolist() == [3, 0] and out.fail_kind.tolist() == [0, imex_diff.NON_FINITE_STATE]
+    assert seen and all(seen)
+
+
+def test_under_noise_the_mask_holds_too():
+    model = _model(2, 2)
+    keep = _disc(model, 2)
+    noise = dict(kBT_noise=1e-4, noise_scale=1.0, noise_mode="gaussian", sigma_noise=0.5, noise_eval="ito",
+                 predictor_floor=0.0)
+    runs = [rollout_imex(model, _start(model), _box(2), 1.1, 0.003, 3, m_stab="mean", noise=noise, depth=1.0,
+                         generator=torch.Generator().manual_seed(4), keep_modes=m, **SCHEME) for m in (None, keep)]
+    assert not runs[1][1:][..., ~keep].any() and runs[0][1:][..., ~keep].abs().max() > 1e-6
+    assert torch.equal(runs[1][1][..., keep], runs[0][1][..., keep])                   # one step, one noise
+
+
+def _mask(change=(), shape=(12, 6)):
+    m = torch.ones(shape, dtype=torch.bool)
+    for at in change:
+        m[at] = False
+    return m
+
+
+@pytest.mark.parametrize("mask, error, message", [
+    (_mask().double(), TypeError, "bool tensor"),
+    (_mask().numpy(), TypeError, "bool tensor"),
+    (_mask(shape=(12, 10)), ValueError, "half spectrum"),
+    (_mask()[None], ValueError, "half spectrum"),
+    (_mask([(0, 0)]), ValueError, "k = 0"),
+    (_mask([(2, 0)]), ValueError, "index 0 of the last axis"),
+    (_mask([(2, 5)]), ValueError, "index 5 of the last axis"),
+])
+def test_a_wrong_set_of_modes_is_refused(mask, error, message):
+    model = _model(2, 2)
+    with pytest.raises(error, match=message):
+        rollout_imex(model, _start(model), _box(2), 1.0, 0.003, 1, m_stab="mean", keep_modes=mask, **SCHEME)
+    with pytest.raises(error, match=message):
+        rollout_imex_diff(model, _start(model, 2), _box(2).expand(2, 2), 1.0, 0.003, 1, kB=KB, m_stab="mean",
+                          keep_modes=mask)
+
+
+def test_a_mask_with_both_of_two_conjugate_modes_or_an_inner_mode_is_taken():
+    """Without (2, 0) goes its conjugate (10, 0); (6, 0) is its own; an inner column holds no conjugates."""
+    for ndim, change in [(2, [(2, 0), (10, 0), (6, 0), (3, 5), (9, 5), (4, 2)]),
+                         (3, [(1, 2, 0), (5, 6, 0), (3, 4, 3), (2, 7, 3), (4, 1, 3), (1, 1, 1)])]:
+        model = _model(ndim, 2)
+        h = _start(model)
+        got = rollout_imex(model, h, _box(ndim), 1.0, 0.003, 2, m_stab="mean", keep_modes=_mask(change, h.shape[2:]),
+                           **SCHEME)
+        assert int((got[-1, 0] == 0).sum()) == len(change)
+
+
+@pytest.mark.parametrize("kw, error, message", [
+    (dict(state_floor=-1e-6), ValueError, "finite and >= 0"),
+    (dict(state_floor=float("nan")), ValueError, "finite and >= 0"),
+    (dict(state_floor=float("inf")), ValueError, "finite and >= 0"),
+    (dict(state_floor=True), TypeError, "must be a number"),
+    (dict(state_floor=None), TypeError, "must be a number"),
+    (dict(state_floor=0.1, density_scale=torch.ones(2, 3)), ValueError, r"\(2, 4\)"),
+    (dict(density_scale=torch.ones(2, 4)), ValueError, r"\(2, 3\)"),
+])
+def test_a_wrong_floor_or_scale_is_refused(kw, error, message):
+    model = _model(2, 2)
+    with pytest.raises(error, match=message):
+        rollout_imex_diff(model, _start(model, 2), _box(2).expand(2, 2), 1.0, 0.003, 3, kB=KB, m_stab="mean", **kw)

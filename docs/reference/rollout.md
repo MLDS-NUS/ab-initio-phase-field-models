@@ -216,6 +216,18 @@ because it slows the present species as well. With `bound_present` the `stabilis
 switch). `r_raw`, `r_used` and `ratio_after` mean what they do above; without the factor `ratio_after` is
 `r_block / bound_margin` wherever `r_block > 1`.
 
+**`keep_modes`.** A bool mask of the half spectrum, `rho_hat0.shape[2:]`, one for all species. After every step the
+modes outside it are set to zero, before the state projection. It is for a model that was fitted on the modes up to
+some `k_max` and does not damp the ones beyond. The modes up to `k_max` in a reference box are
+
+    keep = model.ops.band_mask(box0[None], k_max)[0, 0]        # 0 < |k| <= k_max
+    keep[0, 0] = True                                          # k = 0; keep[0, 0, 0] in three dimensions
+
+The mask does not follow the box, so no mode enters or leaves at the edge when the box changes. Refused: a mask of
+another shape, one without `k = 0`, and one that keeps a mode and not its complex conjugate, where the half spectrum
+holds both. The start state is not changed. The projection acts last, so a state it had to change has small amplitudes
+outside the mask until the next step.
+
 `aipf.rollout.bound_ratio(model, rho_hat, T, *, clamp_rho=None)` computes the same quantities from one state
 without rolling out: `r_raw`, `r_used`, `cell`, `ratios` (float64 on the grid), `M_bar`, `cond`, `floored` and
 `M_s` at `bound_margin = 1`. A caller can check the states of a `"mean"` run with it: where `r_raw > 2` at a stiff
@@ -240,7 +252,9 @@ training on short rollouts. `rollout_imex`, `rollout_speedup` and `aipf train` d
 | `m_stab`, `bound_margin`, `refresh_every`, `stabiliser_hessian` | as above; `m_stab` is required |
 | `bound_present`, `bound_block_factor` | as above; the mask is `(n,)`, or `(B, n)` with one per row |
 | `row_steps` | `(B,)`: a row stops after that many steps. With `save_every > 1` each must be a saved step |
-| `density_scale` | `(B, n_steps)`: see below |
+| `density_scale` | `(B, n_steps)`, or `(B, n_steps + 1)` with a `state_floor`: see below |
+| `keep_modes` | as above, one mask for all rows |
+| `state_floor` | the lowest density of the state after each step; 0 is off. See below |
 | `save_every` | the start state and every `save_every`-th step are returned, and the last |
 | `checkpoint` | recompute each step in the backward pass: less memory, more time |
 | `stabiliser_log` | a list that gets the dict above for every `M_s` computed, with the row's index as `row` |
@@ -271,13 +285,23 @@ kept per volume of a reference cell while the model reads the density in the act
 `s = V_ref / V`. `Hess f_loc` is rebuilt when `s` changes. `M_s` follows `refresh_every` alone, so use
 `refresh_every=1` when the box or the scale changes much.
 
+**A density floor.** `state_floor` is `rollout_imex`'s `state_proj="floor"`, `state_clamp=state_floor`,
+`mass_restore="headroom"`: the density is raised to the floor where it is below, and every species' mean is kept. It
+acts last, after `keep_modes`, on the density that the next step reads. With a `density_scale` that is `s[:, i + 1]`
+times the state after step `i + 1`, so the scale needs one more entry for the state after the last step. A row that is
+nowhere below the floor does not change by a bit when another row is.
+
 **A row that fails** ends there and the others go on. `fail_kind` is 0 for a row that took all its steps, 1 where
 `M_s` was refused (where `rollout_imex` raises) or is not finite, 2 where a step gave a state that is not finite.
 `steps_ok` counts the steps before that. Its states up to there are kept, the later ones are zero and carry no
 gradient, and no infinite number of its last step enters the graph.
 
+A species may be absent with a density of exactly zero. The mobility has the factor `sqrt(rho)`, and its derivative at
+zero, which would be infinite, is taken as 0: such a species has no flux and stays at zero.
+
 There is no noise, `clamp_rho`, `v_ext` or `kbt_field`, and a model with a `stabilizer_mobility` hook is refused.
-`tests/unit/test_rollout_imex_diff.py` checks all of this, the gradient against central differences included.
+`tests/unit/test_rollout_imex_diff.py` and `tests/unit/test_rollout_stabiliser_options.py` check all of this, the
+gradient against central differences included.
 
 ## Precision
 

@@ -17,14 +17,14 @@ from typing import Iterator, List, Optional, Tuple
 import torch
 from torch.utils.checkpoint import checkpoint as _checkpoint
 
-from aipf.solve import hermitianize
+from aipf.solve import hermitianize, project_state
 from aipf.solve.precision import working_dtypes
 from aipf.spectral import CHANNEL_LAST, CHANNEL_SECOND, DC, MATRIX_LAST, exact_mode_indices, k_squared, model_ndim
 
 from .imex import (_STABILIZER_RTOL, BOUND, BOUND_RIDGE, StabiliserRefused, _block_ratios, _bound_record,
-                   _bound_stabiliser, _check_bound_margin, _check_bound_present, _check_kernel_psd,
-                   _check_refresh_every, _check_stabiliser_hessian, _identity, _inverse, _require_pair_kernel,
-                   _scheme_ops, _stabilizer_hook, psd_correction)
+                   _bound_stabiliser, _check_bound_margin, _check_bound_present, _check_keep_modes,
+                   _check_kernel_psd, _check_refresh_every, _check_stabiliser_hessian, _identity, _inverse,
+                   _keep_only, _require_pair_kernel, _scheme_ops, _stabilizer_hook, psd_correction)
 from .noise import in_matrix_batches, largest_eigenvalues, max_norm_mobility
 
 #: ``DiffRollout.fail_kind``: the row took every step it was asked for,
@@ -118,11 +118,20 @@ def _scale_path(density_scale, B: int, n_entries: int, real: torch.dtype,
         return None, [False] * n_entries
     t = torch.as_tensor(density_scale).detach()
     if tuple(t.shape) != (B, n_entries):
-        raise ValueError(f"density_scale must be {(B, n_entries)}, one number per row and step, got {tuple(t.shape)}")
+        raise ValueError(f"density_scale must be {(B, n_entries)}: one number per row and step, and with a state_floor "
+                         f"above 0 one more for the state after the last step; got {tuple(t.shape)}")
     t = t.to(real)
     if not bool((torch.isfinite(t) & (t > 0)).all()):
         raise ValueError("density_scale must be finite and positive")
     return t.to(device), [False] + (t[:, 1:] != t[:, :-1]).any(0).tolist()
+
+
+def _check_state_floor(state_floor, real: torch.dtype) -> float:
+    if isinstance(state_floor, bool) or not isinstance(state_floor, numbers.Real):
+        raise TypeError(f"state_floor must be a number, got {state_floor!r}")
+    if not (0.0 <= state_floor <= torch.finfo(real).max):
+        raise ValueError(f"state_floor must be finite and >= 0 (0: no floor), got {state_floor!r}")
+    return float(state_floor)
 
 
 def _check_frozen(frozen, shape, C_shape, real: torch.dtype, device) -> tuple:
@@ -231,6 +240,11 @@ def _hessian_rows(model, rho_bar: torch.Tensor, kBT: torch.Tensor) -> torch.Tens
     return H if graph else H.detach()
 
 
+def _divided(z: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """``z / s``, exact at ``s = 1``, which torch's complex / real is not."""
+    return torch.complex(z.real / s, z.imag / s)
+
+
 def _inverse_rows(A: torch.Tensor) -> torch.Tensor:
     """:func:`~aipf.rollout.imex._inverse`, with NaN for a singular matrix where that one raises: a singular operator
     ends its row, not the batch."""
@@ -332,6 +346,23 @@ class _Scheme:
             k2, W_k = self.wavevectors(boxes)
             return self.advance(u, boxes, T, dt, *self.operators(M_s, W_k, Hb, C, k2, dt))
 
+    def floored(self, v, s, floor: float) -> torch.Tensor:
+        """The states ``v`` with ``s v >= floor`` in every cell and ``k = 0`` as it was (:func:`project_state` with
+        ``"floor"``). A row that is nowhere below the floor is returned untouched: ``project_state`` repeats its pass
+        for a whole batch, which would change that row by round-off."""
+        u = v if s is None else s * v
+        with torch.no_grad():
+            lowest = self.ops.irfft(u * self.N).flatten(1).amin(-1)
+            low = lowest < torch.tensor(floor, dtype=self.real, device=u.device)
+        at = low.nonzero()[:, 0]
+        if not len(at):
+            return v
+        p = project_state(u.index_select(0, at), self.ops, floor, state_proj="floor")
+        if s is not None:
+            p = _divided(p, s.index_select(0, at))
+            p[DC[self.ndim]] = v.index_select(0, at)[DC[self.ndim]]
+        return p if len(at) == len(v) else v.index_copy(0, at, p)
+
     @torch.no_grad()
     def freeze(self, u, T, m_stab, margin, present, block_factor: bool,
                log: bool) -> Tuple[torch.Tensor, torch.Tensor, List[dict]]:
@@ -382,7 +413,8 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                       m_stab, bound_margin: Optional[float] = None, refresh_every: Optional[int] = None,
                       row_steps=None, density_scale: Optional[torch.Tensor] = None,
                       stabiliser_hessian: Optional[str] = None, bound_present: Optional[torch.Tensor] = None,
-                      bound_block_factor: bool = False, save_every: int = 1,
+                      bound_block_factor: bool = False, keep_modes: Optional[torch.Tensor] = None,
+                      state_floor: float = 0.0, save_every: int = 1,
                       checkpoint: bool = False, stabiliser_log: Optional[list] = None,
                       record_stabiliser: bool = False,
                       frozen_stabiliser: Optional[StabiliserRecord] = None) -> DiffRollout:
@@ -396,14 +428,20 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
 
     ``density_scale`` ``(B, n_steps)``: the step from ``rho`` runs on the density ``s rho`` and its result is divided
     by ``s``, with ``k = 0`` written back, for a state kept per reference volume while the model reads the density in
-    the actual one. ``row_steps`` ``(B,)``: a row stops after that many steps. ``checkpoint``: recompute each step in
-    the backward pass, which saves memory. ``stabiliser_log``, a list, receives the dict of ``rollout_imex`` with the
+    the actual one. ``keep_modes``, the mask of ``rollout_imex``, and ``state_floor`` act on the state after each step,
+    in this order: the modes outside the mask are set to zero, then the density that the next step reads,
+    ``s rho`` with its scale, is projected onto ``>= state_floor`` with every species' mean kept
+    (:func:`~aipf.solve.project_state`). ``density_scale`` then has one more entry, ``(B, n_steps + 1)``, for the
+    state after the last step. Off: ``None`` and ``0``.
+
+    ``row_steps`` ``(B,)``: a row stops after that many steps. ``checkpoint``: recompute each step in the backward
+    pass, which saves memory. ``stabiliser_log``, a list, receives the dict of ``rollout_imex`` with the
     row's index as ``row`` for every ``M_s`` computed. ``record_stabiliser`` returns ``M_s`` and the correction of
     ``stabiliser_hessian`` for every step, and ``frozen_stabiliser``, such a record, is used in their place: a finite
     difference then measures the derivative that the gradient takes, in which both are constant.
 
     A row whose ``M_s`` is refused or whose state is not finite ends there; its states so far are kept and the other
-    rows go on (:class:`DiffRollout`). There is no noise, no density guard and no external field. A model with a
+    rows go on (:class:`DiffRollout`). There is no noise, no ``clamp_rho`` and no external field. A model with a
     ``stabilizer_mobility``, or whose ``f_local`` has no ``mu_pointwise_diff``, is refused, and so is one whose
     forward pass does not read ``f_local.mu_pointwise``."""
     _check_model(model, m_stab)
@@ -420,9 +458,10 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
     real, cplx = working_dtypes(model, rho_hat0, "rollout_imex_diff")
     device, B, n = rho_hat0.device, int(rho_hat0.shape[0]), int(rho_hat0.shape[1])
     present = _check_bound_present(bound_present, bound_block_factor, m_stab, n, B, device)
+    keep_mask, floor = _check_keep_modes(keep_modes, rho_hat0, model), _check_state_floor(state_floor, real)
     last = _row_steps(row_steps, B, n_steps, save_every)
     box_path, box_moved = _box_path(boxes, B, n_steps, ndim, real, device)
-    scale, scale_moved = _scale_path(density_scale, B, n_steps, real, device)
+    scale, scale_moved = _scale_path(density_scale, B, n_steps + (floor > 0.0), real, device)
     T_row, dt_row = _per_row(T, B, "T"), _per_row(dt, B, "dt")
     T_all = torch.tensor(T_row, dtype=real, device=device)
     dt_all = torch.tensor(dt_row, dtype=real, device=device)
@@ -530,8 +569,16 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                 M_s, stale = M_s.index_select(0, index(keep)), True
             if rows:
                 if s is not None:
-                    out = torch.complex(out.real / s, out.imag / s)     # complex / real is not exact at s = 1
+                    out = _divided(out, s)
                     out[DC[ndim]] = state[DC[ndim]]
+                if keep_mask is not None:
+                    out = _keep_only(out, keep_mask)
+                if floor > 0.0:
+                    s = None if scale is None else scheme.per_row(scale[at, step], 1)
+                    if checkpoint and torch.is_grad_enabled():
+                        out = _checkpoint(scheme.floored, out, s, floor, use_reentrant=False, preserve_rng_state=False)
+                    else:
+                        out = scheme.floored(out, s, floor)
                 state = out
             if step % save_every == 0 or step == n_steps:
                 if len(rows) == B:
