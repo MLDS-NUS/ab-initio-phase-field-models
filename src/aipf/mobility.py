@@ -239,7 +239,7 @@ class Mobility(nn.Module):
         M_tilde = cholesky_raw_to_matrix(raw, self.n_species)
 
         g = mobility_prefactor(rho, self.prefactor_form)
-        s = torch.sqrt(g.clamp(min=0.0))
+        s = _sqrt(g.clamp(min=0.0))
         M = M_tilde * (s.unsqueeze(-1) * s.unsqueeze(-2))
 
         if self.t_form == "arrhenius":
@@ -250,6 +250,15 @@ class Mobility(nn.Module):
             a = torch.sqrt(c)
             M = M * (a.unsqueeze(-1) * a.unsqueeze(-2))
         return M
+
+
+def _sqrt(x: torch.Tensor) -> torch.Tensor:
+    """``sqrt(x)``, with the derivative 0 at ``x = 0``, where autograd has infinity and a product with 0 gives NaN.
+    A species of exactly zero density has no flux and stays zero, so nothing depends on that derivative."""
+    if not x.requires_grad:
+        return torch.sqrt(x)
+    zero = x == 0.0
+    return torch.sqrt(x.masked_fill(zero, 1.0)).masked_fill(zero, 0.0)
 
 
 # ===========================================================================

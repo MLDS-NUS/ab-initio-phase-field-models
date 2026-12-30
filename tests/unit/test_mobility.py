@@ -304,3 +304,26 @@ def test_forms_are_declared_tuples_not_open_ended():
     assert SHAPE_FORMS == ("fixed", "constant", "mlp_rho", "mlp_rho_t",
                            "lattice_scalar")
     assert T_FORMS == ("none", "arrhenius")
+
+
+@pytest.mark.parametrize("prefactor", ["partial_density", "mole_fraction"])
+def test_the_derivative_at_zero_density_is_finite_and_elsewhere_the_same(prefactor):
+    """``sqrt(g)`` has an infinite derivative at ``g = 0``; a gradient through a density of exactly zero is finite."""
+    model = _constant_model(3, prefactor).double()
+    rho, T = _rho(3).double() / 3.0, _T().double()
+    rho[0, 1] = 0.0
+    weight = torch.randn(7, 3, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    x = rho.clone().requires_grad_(True)
+    M = model(x, T)
+    assert torch.equal(M.detach(), model(rho, T))
+    grad = torch.autograd.grad((weight * M).sum(), x)[0]
+    assert torch.isfinite(grad).all()
+    eps, central = 1e-6, torch.zeros_like(rho)
+    for i in range(3):
+        up, down = rho.clone(), rho.clone()
+        up[:, i] += eps
+        down[:, i] -= eps
+        central[:, i] = ((weight * (model(up, T) - model(down, T))).sum((-1, -2)) / (2.0 * eps)).detach()
+    away = torch.ones(7, dtype=torch.bool)
+    away[0] = False
+    assert torch.allclose(grad[away], central[away], rtol=1e-6, atol=1e-9)
