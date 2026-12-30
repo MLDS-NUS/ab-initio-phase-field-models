@@ -407,10 +407,10 @@ def test_a_refused_hook_stops_its_row(what, monkeypatch):
     assert len(calls) == 3 * STEPS - (STEPS - 2)                                          # a stopped row is skipped
 
 
-@pytest.mark.parametrize("source", ["hook", "bound"])
-def test_a_solve_on_the_host_that_meets_a_non_finite_matrix_stops_its_row(source, monkeypatch):
+@pytest.mark.parametrize("source, factor", [("hook", float("nan")), ("bound", 5e307), ("bound", 6e307), ("bound", 1e308)])
+def test_a_solve_on_the_host_that_meets_a_non_finite_matrix_stops_its_row(source, factor, monkeypatch):
     """On the CPU ``eigvalsh`` raises for such a matrix: in a hook that takes eigenvalues of the cells, and in the exact
-    bound where finite cells overflow against ``M(rho_bar)``."""
+    bound where finite cells overflow against ``M(rho_bar)``, in the product or only where it is made symmetric."""
     model, h, info = _model(), _batch(), {}
     kw = {**KW, **_options("modes"), "bound_eig": "exact"}
     if source == "hook":
@@ -418,7 +418,7 @@ def test_a_solve_on_the_host_that_meets_a_non_finite_matrix_stops_its_row(source
         monkeypatch.setattr(model, "stabilizer_mobility",
                             lambda rho, T: imex.max_norm_mobility(model, rho, T, 2), raising=False)
     healthy = rollout_speedup(model, h, *RUN, **kw)
-    _limit(monkeypatch, model, healthy, value=float("nan") if source == "hook" else 1e308)
+    _limit(monkeypatch, model, healthy, value=factor)
     got = rollout_speedup(model, h, *RUN, on_failure="stop_row", info=info, **kw)
     assert (info["failures"][1]["kind"], info["failures"][1]["step"]) == ("refused", FAIL)
     assert "non-finite" in info["failures"][1]["message"]

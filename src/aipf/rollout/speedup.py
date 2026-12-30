@@ -1625,7 +1625,7 @@ class SpeedUpSPDE:
 
     def _stop_failed(self, h: torch.Tensor) -> torch.Tensor:
         """``on_failure="stop_row"``, after a step gave ``h``: a row that failed a check of this step, or whose ``h`` is
-        not finite, stops, and every stopped row keeps the state from before its failed step."""
+        not finite, stops and keeps the state from before the step, as does every row that has stopped earlier."""
         self._flag("state_nonfinite", ~torch.isfinite(h).flatten(1).all(-1))
         self.stopped.copy_(torch.stack([s > 0 for s in self.fail_step.values()]).any(0))
         return torch.where(self.stopped.view((self.B,) + (1,) * (self.ndim + 1)), self.state, h)
@@ -1896,6 +1896,7 @@ class SpeedUpSPDE:
             _, lam, V = _imex._floored_eigh(M_bar)
             W = (V * lam.rsqrt()) @ V.T
             cells = W @ cells.to(torch.float64) @ W
+            cells = 0.5 * (cells + cells.transpose(-1, -2))                # as the solver gets it: the sum can overflow
         return bool(torch.isfinite(cells).all())
 
     def _draw(self):

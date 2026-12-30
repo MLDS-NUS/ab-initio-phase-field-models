@@ -609,7 +609,7 @@ fluctuations.
 |---|---|---|
 | one box, `rhs="model"`, `state_proj="floor"`, against `rollout_imex`: with and without `v_ext` and `kbt_field`, every `noise_eval` and `m_stab`, the stabiliser's options and `keep_modes`, refreshed or not, float32 and float64, CPU and CUDA (with the graph), except the next line | bit for bit | the same kernels in the same order |
 | the same with `m_stab="bound"` refreshed by `bound_eig="batched"` (the default) on CUDA | round-off (in float32 often no bit, as `M_s` is rounded to it) | the eigenvalues come from another solver than `rollout_imex`'s; `bound_eig="exact"` keeps the bits |
-| the same with `state_proj="domain"` | round-off | the engine projects every cell (a graph cannot skip cells), `rollout_imex` only the cells outside the domain, and for two species the distances to its edges then round differently |
+| one box, `rhs="model"`, `state_proj="domain"`, against `rollout_imex` | round-off | the engine projects every cell (a graph cannot skip cells), `rollout_imex` only the cells outside the domain, and for two species the distances to its edges then round differently |
 | `rhs="fused"`, with either `cell_fn`, against `rollout_imex` | round-off | the drift's sums run in another order (in the kernel, in registers per cell) |
 | the other rows of a batch in which one row stops (`on_failure="stop_row"`) against the batch in which it does not fail | bit for bit | no operation mixes rows |
 | a row of a batch against its one-box run | round-off | the networks' matrix products and the transforms see a larger batch |
