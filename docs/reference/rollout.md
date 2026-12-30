@@ -218,7 +218,8 @@ stiff mode is over-corrected. `bound_block_factor=True` multiplies `B` by
     r' = max(1, max over cells of lambda_max(B^-1/2 M(rho(x)) B^-1/2))
 
 the smallest factor with which `M(rho(x)) <= M_s / bound_margin` holds again in every cell. It is a switch of its own
-because it slows the present species as well. With `bound_present` the `stabiliser_log` also has `r_present` (`r_p`),
+because it costs accuracy: a larger `M_s` slows the present species as well and makes the error of a given `dt` larger,
+so compare with a smaller `dt` when it is on. With `bound_present` the `stabiliser_log` also has `r_present` (`r_p`),
 `r_block` (`r'`, also when it is not applied, so a run shows by how much it misses the bound) and `block_factor` (the
 switch). `r_raw`, `r_used` and `ratio_after` mean what they do above; without the factor `ratio_after` is
 `r_block / bound_margin` wherever `r_block > 1`.
