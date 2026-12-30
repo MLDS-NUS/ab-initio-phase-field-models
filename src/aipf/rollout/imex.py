@@ -177,6 +177,30 @@ def _check_bound_margin(m_stab, bound_margin, hook) -> Optional[float]:
     return margin
 
 
+def _check_bound_present(bound_present, bound_block_factor, m_stab, n: int, B: int,
+                         device) -> Optional[torch.Tensor]:
+    """``bound_present`` as a mask ``(B, n)`` on ``device``, or ``None``; refused without ``m_stab="bound"``, in
+    another shape or dtype, or for a row with no present species. ``bound_block_factor`` needs a mask."""
+    if not isinstance(bound_block_factor, bool):
+        raise TypeError(f"bound_block_factor must be True or False, got {bound_block_factor!r}")
+    if bound_present is None:
+        if bound_block_factor:
+            raise ValueError("bound_block_factor=True multiplies the ratios that bound_present sets per block of "
+                             "species, and bound_present is None")
+        return None
+    if not (isinstance(m_stab, str) and m_stab == BOUND):
+        raise ValueError(f"bound_present is a setting of m_stab='bound' only, and m_stab is {m_stab!r}")
+    if not isinstance(bound_present, torch.Tensor) or bound_present.dtype != torch.bool:
+        got = bound_present.dtype if isinstance(bound_present, torch.Tensor) else type(bound_present).__name__
+        raise TypeError(f"bound_present must be a bool tensor (True: the species is present), got {got}")
+    if tuple(bound_present.shape) not in ((n,), (B, n)):
+        raise ValueError(f"bound_present must be ({n},) or ({B}, {n}), got {tuple(bound_present.shape)}")
+    present = bound_present.to(device).expand(B, n)
+    if not bool(present.any(-1).all()):
+        raise ValueError("bound_present has no present species" + ("" if B == 1 else " in at least one row"))
+    return present
+
+
 def _check_refresh_every(refresh_every) -> Optional[int]:
     """``refresh_every`` as an int ``>= 1``, or ``None`` (``M_s`` frozen once, at ``t = 0``)."""
     if refresh_every is None:
@@ -224,15 +248,52 @@ def generalised_ratios(M_bar: torch.Tensor, cells: torch.Tensor) -> torch.Tensor
     return _whitened_ratios(lam_floored, V, cells)
 
 
+def _block_ratios(base: torch.Tensor, W: torch.Tensor, cells: torch.Tensor, r_all: torch.Tensor,
+                  present: torch.Tensor, with_factor: bool) -> tuple:
+    """``(r_p, B, factor)`` of a stabiliser with a ratio of its own for the present species, for ``b`` fields:
+    ``base`` ``(b, n, n)`` the (floored) ``M_bar``, ``W`` its ``base^-1/2``, ``cells`` ``(b, N, n, n)``, all float64,
+    ``r_all`` ``(b,)`` the ratio of all species and ``present`` ``(b, n)``. ``r_p`` ``(b,)``: that ratio of the present
+    block alone, ``1 <= r_p <= r_all``. ``B = S^1/2 base S^1/2``, ``S`` diagonal, ``r_p`` for a present species and
+    ``r_all`` for an absent one. ``factor`` ``(b,)``: the cells' largest generalised eigenvalue against ``B``, at least
+    1 (``None`` without ``with_factor``)."""
+    p = present.to(base.dtype)
+    block = p[:, :, None] * p[:, None, :]
+    # The absent species become a decoupled block, the unit of M_bar in base and zero in the cells: it adds the
+    # eigenvalue 0 to every ratio, and rows with different species stay one batch.
+    unit = torch.diagonal(base, dim1=-2, dim2=-1).amax(-1)
+    lam, V = torch.linalg.eigh(base * block + torch.diag_embed((1.0 - p) * unit[:, None]))
+    lam = torch.maximum(lam, BOUND_RIDGE * lam[:, -1:])
+    W_p = (V * lam.rsqrt()[:, None]) @ V.transpose(-1, -2)
+    r_p = torch.minimum(_congruent_ratios(W_p, cells * block[:, None]).amax(-1).clamp(min=1.0), r_all)
+    root = torch.where(present, r_p[:, None], r_all[:, None]).sqrt()
+    scale = root[:, :, None] * root[:, None, :]
+    factor = None
+    if with_factor:                         # against B: M_bar^-1/2 (S^-1/2 M S^-1/2) M_bar^-1/2 has its eigenvalues
+        factor = _congruent_ratios(W, cells / scale[:, None]).amax(-1).clamp(min=1.0)
+    return r_p, scale * base, factor
+
+
+def _congruent_ratios(W: torch.Tensor, cells: torch.Tensor) -> torch.Tensor:
+    """The largest eigenvalue of every ``W_b cells_bx W_b``, ``(b, N)``."""
+    C = W[:, None] @ cells @ W[:, None]
+    return largest_eigenvalues(0.5 * (C + C.transpose(-1, -2)))
+
+
 def _bound_stabiliser(model, rho: torch.Tensor, rho_bar: torch.Tensor, T_t: torch.Tensor, n: int,
-                      ndim: int, margin: float) -> tuple:
+                      ndim: int, margin: float, present: Optional[torch.Tensor] = None,
+                      block_factor: bool = False, log: bool = False) -> tuple:
     """``(M_s, cells, info)`` of ``m_stab="bound"`` on the real field ``rho``. ``M_bar`` is built as ``"mean"``
     builds it; ``ratios`` are the cells' largest generalised eigenvalues against it (float64, C order),
     ``r_raw`` their maximum and ``r_used = max(r_raw, 1)``. ``M_s = margin * r_used * M_bar`` in ``M_bar``'s
     dtype (the product taken in float64), or, when the eigenvalue floor raises any eigenvalue of ``M_bar``
     (``floored``), ``margin * r_used * V diag(lam_floored) V^T``, so the bound holds along ``M_bar``'s null
     directions too. A non-finite ``M_bar``, cell, ``r`` or ``M_s`` is refused, naming which, and so is an
-    ``M_bar`` with no positive eigenvalue or with a negative one beyond ``_STABILIZER_RTOL`` of the largest."""
+    ``M_bar`` with no positive eigenvalue or with a negative one beyond ``_STABILIZER_RTOL`` of the largest.
+
+    ``present`` ``(n,)``: a ratio of its own for the present species (:func:`_block_ratios`), with
+    ``M_s = margin * B``, or ``margin * factor * B`` with ``block_factor``; ``info`` then has ``r_present``,
+    ``r_block`` (the factor; ``None`` when neither ``block_factor`` nor ``log`` asks for it) and ``block_factor``.
+    With every species present that is the ``M_s`` above."""
     M_bar = _mean_mobility(model, rho_bar, T_t, n, ndim)
     if not bool(torch.isfinite(M_bar).all()):
         raise StabiliserRefused(
@@ -264,18 +325,29 @@ def _bound_stabiliser(model, rho: torch.Tensor, rho_bar: torch.Tensor, T_t: torc
     r_raw = float(ratios[i])
     r_used = max(r_raw, 1.0)
     floored = not torch.equal(lam_floored, lam)
+    base = M_bar.to(torch.float64)
     if floored:
         M_f = (V * lam_floored) @ V.T
-        M_s = (margin * r_used * (0.5 * (M_f + M_f.T))).to(M_bar.dtype)
+        base = 0.5 * (M_f + M_f.T)
+    blocks = {}
+    if present is not None:
+        blocks = {"r_present": r_used, "r_block": 1.0, "block_factor": block_factor}
+    if present is None or bool(present.all()):
+        M_s = (margin * r_used * base).to(M_bar.dtype)
     else:
-        M_s = (margin * r_used * M_bar.to(torch.float64)).to(M_bar.dtype)
+        W = (V * lam_floored.rsqrt()) @ V.T
+        r_p, B, factor = _block_ratios(
+            0.5 * (base + base.T)[None], W[None], cells.detach().to(device=W.device, dtype=torch.float64)[None],
+            torch.tensor([r_used], dtype=torch.float64, device=W.device), present[None], block_factor or log)
+        blocks.update(r_present=float(r_p), r_block=None if factor is None else float(factor))
+        M_s = ((margin * blocks["r_block"] if block_factor else margin) * B[0]).to(M_bar.dtype)
     if not bool(torch.isfinite(M_s).all()):
         raise StabiliserRefused(
             f"m_stab='bound': M_s = {margin!r} * {r_used!r} * M(rho_bar) is non-finite in "
             f"{M_bar.dtype}")
     cond = float(lam[-1] / lam[0]) if float(lam[0]) > 0.0 else float("inf")
     info = {"r_raw": r_raw, "r_used": r_used, "index": i, "ratios": ratios, "M_bar": M_bar,
-            "cond": cond, "floored": floored}
+            "cond": cond, "floored": floored, **blocks}
     return M_s, cells, info
 
 
@@ -296,7 +368,8 @@ def _bound_record(info: dict, M_s: torch.Tensor, cells: torch.Tensor, margin: fl
             "ratio_min": float(ratios.min()), "ratio_mean": float(ratios.mean()),
             "ratio_max": float(ratios.max()), "cond": info["cond"],
             "floored": info["floored"],
-            "ratio_after": float(generalised_ratios(M_s, cells).max())}
+            "ratio_after": float(generalised_ratios(M_s, cells).max()),
+            **{key: info[key] for key in ("r_present", "r_block", "block_factor") if key in info}}
 
 
 def _full_grid(rho_hat0: torch.Tensor, what: str, ndim: int = 3, declared=None) -> tuple:
@@ -576,7 +649,9 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
                  bound_margin: Optional[float] = None,
                  refresh_every: Optional[int] = None,
                  stabiliser_log: Optional[list] = None,
-                 stabiliser_hessian: Optional[str] = None) -> torch.Tensor:
+                 stabiliser_hessian: Optional[str] = None,
+                 bound_present: Optional[torch.Tensor] = None,
+                 bound_block_factor: bool = False) -> torch.Tensor:
     """Advance one field ``rho_hat0`` ``(1, n, Gx, Gy, Gzr)`` in box ``(3,)`` at scalar ``T``; returns the
     saved states ``(n_saved, n, Gx, Gy, Gzr)`` on the CPU. ``noise=None`` is deterministic; otherwise a
     dict with ``kBT_noise``, ``noise_scale``, ``noise_mode``, ``sigma_noise``, ``noise_eval``,
@@ -608,7 +683,13 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
     ``A`` and in the explicit term alike, so that no eigenvalue of ``A`` falls below 1 whatever ``dt``: those of
     ``Hess f_loc(rho_bar)`` for ``"psd_local"``, which needs a ``W_hat(k)`` without any, those of
     ``Hess f_loc(rho_bar) + W_hat(k)`` at every ``k`` for ``"psd_total"``. The drift and the steady states stay. The
-    log then also has ``n_clipped`` and ``min_eig``."""
+    log then also has ``n_clipped`` and ``min_eig``.
+
+    ``bound_present`` ``(n,)``, a bool mask for ``m_stab="bound"``, gives the present species a ratio of their own:
+    ``M_s = bound_margin * B``, ``B = S^1/2 M(rho_bar) S^1/2`` with ``S`` that ratio for a present species and ``r``
+    for an absent one, whose small mean makes ``r`` large. ``B`` alone does not bound every cell's mobility.
+    ``bound_block_factor=True`` multiplies it by the smallest number ``>= 1`` with which it does. The log then has
+    ``r_present``, ``r_block`` (that number, also when it is not applied) and ``block_factor``."""
     _require_pair_kernel(model)
     stabiliser_hessian = _check_stabiliser_hessian(stabiliser_hessian)
     hook = _stabilizer_hook(model, m_stab)
@@ -639,6 +720,7 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
         boxes = box.unsqueeze(0).to(device)
     rho_hat = rho_hat0.clone()
     n = rho_hat.shape[1]
+    present = _check_bound_present(bound_present, bound_block_factor, m_stab, n, 1, device)
     rho_bar = _mean_density(rho_hat0, ndim)
     kBT = kB * float(T)
     t_kw = {"dtype": real} if fp64 else {}
@@ -657,13 +739,15 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
                     mass_restore, noise, generator, w_scale, hook,
                     ndim=ndim, depth=depth, real=real, cplx=cplx,
                     bound_margin=bound_margin, refresh_every=refresh_every,
-                    stabiliser_log=stabiliser_log, stabiliser_hessian=stabiliser_hessian)
+                    stabiliser_log=stabiliser_log, stabiliser_hessian=stabiliser_hessian,
+                    bound_blocks=None if present is None else (present[0], bound_block_factor))
 
 
 def _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
-                     bound_margin, stabiliser_log, step: int) -> torch.Tensor:
+                     bound_margin, stabiliser_log, step: int, bound_blocks: Optional[tuple] = None) -> torch.Tensor:
     """``M_s`` from the state ``rho_hat`` after ``step`` steps: the hook, ``"mean"``, ``"max"`` or ``"bound"``;
-    one record appended to ``stabiliser_log`` (a list) when one is given."""
+    one record appended to ``stabiliser_log`` (a list) when one is given. ``bound_blocks``: ``"bound"``'s mask of
+    present species and its ``bound_block_factor``."""
     N = math.prod(ops.grid)
     record = None
     if hook is not None:
@@ -678,7 +762,8 @@ def _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
             _LOG.debug("M_s from m_stab='mean'")
     elif m_stab == BOUND:
         M_s, cells, info = _bound_stabiliser(model, ops.irfft(rho_hat * N), rho_bar, T_t, n, ndim,
-                                             bound_margin)
+                                             bound_margin, *(bound_blocks or (None, False)),
+                                             log=stabiliser_log is not None)
         source = "bound"
         if info["floored"] or info["r_used"] > _BOUND_WARN_R:
             _LOG.warning(
@@ -721,7 +806,8 @@ def _run(model, rho_hat, boxes, T_t, kBT, rho_bar, n, dt, n_steps, save_every,
          depth: Optional[float] = None, real: torch.dtype = torch.float32,
          cplx: torch.dtype = torch.complex64, bound_margin: Optional[float] = None,
          refresh_every: Optional[int] = None,
-         stabiliser_log: Optional[list] = None, stabiliser_hessian: Optional[str] = None) -> torch.Tensor:
+         stabiliser_log: Optional[list] = None, stabiliser_hessian: Optional[str] = None,
+         bound_blocks: Optional[tuple] = None) -> torch.Tensor:
     device = rho_hat.device
     # float64: every buffer float64, the mode indices exact integers; float32: the set it always was.
     ops = _scheme_ops(model, rho_hat, n, ndim, real, device)
@@ -735,7 +821,7 @@ def _run(model, rho_hat, boxes, T_t, kBT, rho_bar, n, dt, n_steps, save_every,
         _check_kernel_psd(W_k)
     H_k, extra = _frozen_hessian(model, W_k, rho_bar, kBT, stabiliser_hessian)
     M_s = _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
-                           bound_margin, stabiliser_log, 0)
+                           bound_margin, stabiliser_log, 0, bound_blocks)
     if stabiliser_log is not None:
         stabiliser_log[-1].update(extra)
 
@@ -764,7 +850,7 @@ def _run(model, rho_hat, boxes, T_t, kBT, rho_bar, n, dt, n_steps, save_every,
                 rho_bar = now
                 H_k, extra = _frozen_hessian(model, W_k, rho_bar, kBT, stabiliser_hessian)
             M_s = _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
-                                   bound_margin, stabiliser_log, step - 1)
+                                   bound_margin, stabiliser_log, step - 1, bound_blocks)
             if stabiliser_log is not None:
                 stabiliser_log[-1].update(extra)
             A_inv, MH, A_pred_inv, MH_pred = _operators(M_s, H_k, k2, dt, n, device, real,

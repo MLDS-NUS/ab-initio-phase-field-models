@@ -21,9 +21,10 @@ from aipf.solve import hermitianize
 from aipf.solve.precision import working_dtypes
 from aipf.spectral import CHANNEL_LAST, CHANNEL_SECOND, DC, MATRIX_LAST, exact_mode_indices, k_squared, model_ndim
 
-from .imex import (_STABILIZER_RTOL, BOUND, BOUND_RIDGE, StabiliserRefused, _bound_record, _bound_stabiliser,
-                   _check_bound_margin, _check_kernel_psd, _check_refresh_every, _check_stabiliser_hessian,
-                   _identity, _inverse, _require_pair_kernel, _scheme_ops, _stabilizer_hook, psd_correction)
+from .imex import (_STABILIZER_RTOL, BOUND, BOUND_RIDGE, StabiliserRefused, _block_ratios, _bound_record,
+                   _bound_stabiliser, _check_bound_margin, _check_bound_present, _check_kernel_psd,
+                   _check_refresh_every, _check_stabiliser_hessian, _identity, _inverse, _require_pair_kernel,
+                   _scheme_ops, _stabilizer_hook, psd_correction)
 from .noise import in_matrix_batches, largest_eigenvalues, max_norm_mobility
 
 #: ``DiffRollout.fail_kind``: the row took every step it was asked for,
@@ -165,10 +166,11 @@ def _check_model(model, m_stab) -> None:
 # M_s of several rows
 # ---------------------------------------------------------------------------
 
-def _bound_rows(M_bar: torch.Tensor, cells: torch.Tensor, margin: float) -> Tuple[torch.Tensor, torch.Tensor, dict]:
+def _bound_rows(M_bar: torch.Tensor, cells: torch.Tensor, margin: float, present: Optional[torch.Tensor] = None,
+                block_factor: bool = False, log: bool = False) -> Tuple[torch.Tensor, torch.Tensor, dict]:
     """:func:`~aipf.rollout.imex._bound_stabiliser` for several rows at once: ``M_bar`` ``(b, n, n)``, ``cells``
-    ``(b, N, n, n)``. Returns ``M_s`` ``(b, n, n)``, ``ok`` ``(b,)`` (``False`` where that function raises; ``M_s`` is
-    NaN there) and its ``info`` with one entry per row."""
+    ``(b, N, n, n)``, ``present`` ``(b, n)``. Returns ``M_s`` ``(b, n, n)``, ``ok`` ``(b,)`` (``False`` where that
+    function raises; ``M_s`` is NaN there) and its ``info`` with one entry per row."""
     n = int(M_bar.shape[-1])
     f64 = torch.float64
     eye = torch.eye(n, dtype=f64, device=M_bar.device)
@@ -190,12 +192,26 @@ def _bound_rows(M_bar: torch.Tensor, cells: torch.Tensor, margin: float) -> Tupl
     floored = (floor != lam).any(-1)
     M_f = (V * floor[:, None]) @ V.transpose(-1, -2)
     base = torch.where(floored[:, None, None], 0.5 * (M_f + M_f.transpose(-1, -2)), Mb)
-    M_s = ((margin * r_used)[:, None, None] * base).to(M_bar.dtype)
+    M_s = (margin * r_used)[:, None, None] * base
+    blocks = {}
+    if present is not None:
+        every = present.all(-1)
+        r_p, B, factor = r_used, base, torch.ones_like(r_used)
+        if not bool(every.all()):
+            sane = torch.where(ok[:, None, None, None], cells.to(f64), eye)
+            r_p, B, factor = _block_ratios(0.5 * (base + base.transpose(-1, -2)), W[:, 0], sane, r_used, present,
+                                           block_factor or log)
+            applied = margin * factor if block_factor else torch.full_like(r_used, margin)
+            M_s = torch.where(every[:, None, None], M_s, applied[:, None, None] * B)
+            r_p = torch.where(every, r_used, r_p)
+            factor = None if factor is None else torch.where(every, torch.ones_like(factor), factor)
+        blocks = {"r_present": r_p, "r_block": factor}
+    M_s = M_s.to(M_bar.dtype)
     ok = ok & torch.isfinite(M_s).flatten(1).all(-1)
     M_s = torch.where(ok[:, None, None], M_s, torch.full_like(M_s, float("nan")))
     cond = torch.where(lam[:, 0] > 0.0, lam[:, -1] / lam[:, 0], torch.full_like(r_raw, float("inf")))
     return M_s, ok, {"r_raw": r_raw, "r_used": r_used, "index": index, "ratios": ratios, "cond": cond,
-                     "floored": floored}
+                     "floored": floored, **blocks}
 
 
 # ---------------------------------------------------------------------------
@@ -317,8 +333,10 @@ class _Scheme:
             return self.advance(u, boxes, T, dt, *self.operators(M_s, W_k, Hb, C, k2, dt))
 
     @torch.no_grad()
-    def freeze(self, u, T, m_stab, margin, log: bool) -> Tuple[torch.Tensor, torch.Tensor, List[dict]]:
-        """``(M_s (b, n, n), ok (b,), records)`` from the states ``u``; one log record per row when ``log``."""
+    def freeze(self, u, T, m_stab, margin, present, block_factor: bool,
+               log: bool) -> Tuple[torch.Tensor, torch.Tensor, List[dict]]:
+        """``(M_s (b, n, n), ok (b,), records)`` from the states ``u``; one log record per row when ``log``.
+        ``present``: ``None``, or ``(b, n)``."""
         model, ndim, n, b = self.model, self.ndim, self.n, int(u.shape[0])
         source = m_stab if isinstance(m_stab, str) else str(m_stab)
         records: List[dict] = [{"source": source} for _ in range(b)] if log else []
@@ -329,10 +347,12 @@ class _Scheme:
             M_bar = self.mean_mobility(rho_bar, T)
             cells = model.mobility(self.ops.irfft(u * self.N), T)
             cells = cells.permute(*MATRIX_LAST[ndim]).reshape(b, -1, n, n)
-            M_s, ok, info = _bound_rows(M_bar, cells, margin)
+            M_s, ok, info = _bound_rows(M_bar, cells, margin, present, block_factor, log)
             for i in range(b if log else 0):
                 if bool(ok[i]):
                     row = {key: value[i] if key == "ratios" else value[i].item() for key, value in info.items()}
+                    if present is not None:
+                        row["block_factor"] = block_factor
                     records[i].update(_bound_record(row, M_s[i], cells[i], margin, self.ops.grid))
         else:
             rows = []
@@ -340,7 +360,8 @@ class _Scheme:
                 rho, T_i = self.ops.irfft(u[i:i + 1] * self.N), T[i:i + 1]
                 try:
                     if m_stab == BOUND:
-                        M, cells, info = _bound_stabiliser(model, rho, rho_bar[i], T_i, n, ndim, margin)
+                        M, cells, info = _bound_stabiliser(model, rho, rho_bar[i], T_i, n, ndim, margin,
+                                                           None if present is None else present[i], block_factor, log)
                         if log:
                             records[i].update(_bound_record(info, M, cells, margin, self.ops.grid))
                     else:
@@ -360,15 +381,17 @@ class _Scheme:
 def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt, n_steps: int, *, kB: float,
                       m_stab, bound_margin: Optional[float] = None, refresh_every: Optional[int] = None,
                       row_steps=None, density_scale: Optional[torch.Tensor] = None,
-                      stabiliser_hessian: Optional[str] = None, save_every: int = 1,
+                      stabiliser_hessian: Optional[str] = None, bound_present: Optional[torch.Tensor] = None,
+                      bound_block_factor: bool = False, save_every: int = 1,
                       checkpoint: bool = False, stabiliser_log: Optional[list] = None,
                       record_stabiliser: bool = False,
                       frozen_stabiliser: Optional[StabiliserRecord] = None) -> DiffRollout:
     """``n_steps`` deterministic steps of the ``B`` fields ``rho_hat0`` ``(B, n, *half spectrum)``, in two or three
     dimensions, with gradients while they are on. ``T`` and ``dt`` are one number or one per row. ``boxes`` is
     ``(B, ndim)``, or ``(B, n_steps, ndim)``, whose entry ``i`` is the box of step ``i + 1``, the one at its start;
-    the mode indices do not change with the box. ``m_stab`` (``"mean"``, ``"max"`` or ``"bound"``), ``bound_margin``
-    ``refresh_every`` and ``stabiliser_hessian`` are those of :func:`~aipf.rollout.imex.rollout_imex`. ``Hess f_loc`` and ``W_hat`` follow
+    the mode indices do not change with the box. ``m_stab`` (``"mean"``, ``"max"`` or ``"bound"``), ``bound_margin``,
+    ``refresh_every``, ``stabiliser_hessian``, ``bound_present`` (``(n,)``, or ``(B, n)`` with a mask per row) and
+    ``bound_block_factor`` are those of :func:`~aipf.rollout.imex.rollout_imex`. ``Hess f_loc`` and ``W_hat`` follow
     the density scale and the box at every step; ``M_s`` follows ``refresh_every`` alone.
 
     ``density_scale`` ``(B, n_steps)``: the step from ``rho`` runs on the density ``s rho`` and its result is divided
@@ -396,6 +419,7 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                          f"{tuple(rho_hat0.shape)}")
     real, cplx = working_dtypes(model, rho_hat0, "rollout_imex_diff")
     device, B, n = rho_hat0.device, int(rho_hat0.shape[0]), int(rho_hat0.shape[1])
+    present = _check_bound_present(bound_present, bound_block_factor, m_stab, n, B, device)
     last = _row_steps(row_steps, B, n_steps, save_every)
     box_path, box_moved = _box_path(boxes, B, n_steps, ndim, real, device)
     scale, scale_moved = _scale_path(density_scale, B, n_steps, real, device)
@@ -450,7 +474,9 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                         M_s = frozen[i, at]
                         ok = torch.isfinite(M_s).flatten(1).all(-1)
                     else:
-                        M_s, ok, entries = scheme.freeze(u, T_t, m_stab, margin, stabiliser_log is not None)
+                        M_s, ok, entries = scheme.freeze(
+                            u, T_t, m_stab, margin, None if present is None else present[at], bound_block_factor,
+                            stabiliser_log is not None)
                     if record is not None:
                         record[i, at] = M_s
                     good = ok.tolist()

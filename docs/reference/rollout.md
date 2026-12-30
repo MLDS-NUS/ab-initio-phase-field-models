@@ -192,6 +192,30 @@ it explicitly. The eigenvalues are taken in float64, and a matrix that has no ne
 bit. The `stabiliser_log` then also has `n_clipped` (the matrices changed: 0 or 1 for `"psd_local"`, the number of
 half-spectrum modes for `"psd_total"`) and `min_eig` (the smallest eigenvalue before the change).
 
+**`bound_present`, a ratio per block of species.** `"bound"` has one ratio `r` for all species. A species that is
+absent has a mean near zero, small ripples in its field make `r` very large, and then every species is slowed: a mode
+whose explicit rate is `x = dt k^2 eig(M_bar H)` moves by `x / (1 + r x) < 1 / r` per step. `bound_present`, a bool
+mask `(n,)`, says which species are present and gives them a ratio of their own:
+
+    r_p = max(1, max over cells of lambda_max(M_bar_pp^-1/2 M_pp(rho(x)) M_bar_pp^-1/2))       the present block p
+    B   = S^1/2 M_bar S^1/2,    S = diag(r_p for a present species, r for an absent one)
+    M_s = bound_margin * B
+
+The caller decides which species are present; no threshold is set here. The mask is fixed for the call, at least one
+species must be present, and `r_p <= r`. A mask that is true everywhere is `"bound"` as above, bit for bit.
+
+`B` alone is not a bound when the two blocks are coupled. With `c` the norm of
+`M_bar_pp^-1/2 M_bar_pa M_bar_aa^-1/2`, below 1, a cell can reach `2 / (1 - c)` times `B`, and above a ratio of 2 a
+stiff mode is over-corrected. `bound_block_factor=True` multiplies `B` by
+
+    r' = max(1, max over cells of lambda_max(B^-1/2 M(rho(x)) B^-1/2))
+
+the smallest factor with which `M(rho(x)) <= M_s / bound_margin` holds again in every cell. It is a switch of its own
+because it slows the present species as well. With `bound_present` the `stabiliser_log` also has `r_present` (`r_p`),
+`r_block` (`r'`, also when it is not applied, so a run shows by how much it misses the bound) and `block_factor` (the
+switch). `r_raw`, `r_used` and `ratio_after` mean what they do above; without the factor `ratio_after` is
+`r_block / bound_margin` wherever `r_block > 1`.
+
 `aipf.rollout.bound_ratio(model, rho_hat, T, *, clamp_rho=None)` computes the same quantities from one state
 without rolling out: `r_raw`, `r_used`, `cell`, `ratios` (float64 on the grid), `M_bar`, `cond`, `floored` and
 `M_s` at `bound_margin = 1`. A caller can check the states of a `"mean"` run with it: where `r_raw > 2` at a stiff
@@ -214,6 +238,7 @@ training on short rollouts. `rollout_imex`, `rollout_speedup` and `aipf train` d
 | `boxes` | `(B, ndim)`, or `(B, n_steps, ndim)`: entry `i` is the box at the start of step `i + 1`. The mode indices do not change with the box |
 | `T`, `dt` | one number, or one per row |
 | `m_stab`, `bound_margin`, `refresh_every`, `stabiliser_hessian` | as above; `m_stab` is required |
+| `bound_present`, `bound_block_factor` | as above; the mask is `(n,)`, or `(B, n)` with one per row |
 | `row_steps` | `(B,)`: a row stops after that many steps. With `save_every > 1` each must be a saved step |
 | `density_scale` | `(B, n_steps)`: see below |
 | `save_every` | the start state and every `save_every`-th step are returned, and the last |

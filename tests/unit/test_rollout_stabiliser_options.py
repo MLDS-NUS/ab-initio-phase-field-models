@@ -2,17 +2,20 @@
 ``rollout_imex_diff``.
 
 ``stabiliser_hessian``: the ``H`` of ``A = I + dt k^2 M_s H`` without its negative eigenvalues, so that no eigenvalue of
-``A`` can approach zero. Off, every option is today's code path; on a state it has no work on, it changes no bit."""
+``A`` can approach zero. ``bound_present``: a ratio of its own for the species that are present, so that an absent one
+does not slow them down, and ``bound_block_factor``, the number that makes it a bound again. Off, every option is today's code path; on a state it has no work on, it changes no bit."""
 from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
+import scipy.linalg
 import torch
 
 from aipf.rollout import rollout_imex, rollout_imex_diff
-from aipf.rollout import imex
-from aipf.rollout.imex import psd_correction
+from aipf.rollout import imex, imex_diff
+from aipf.rollout.imex import _bound_stabiliser, psd_correction
 from test_rollout_imex_diff import (BOXES, CUDA, GRIDS, KB, SCHEME, _box, _close, _model, _problem, _share_hessian,
                                     _start, _worst_error)
 from toy_ndim_model import NdimToyModel
@@ -256,3 +259,234 @@ def test_the_rows_of_a_batch_are_clipped_one_by_one(monkeypatch):
             mine = [e for e in log if e["row"] == b]
             assert [(e["step"], e["n_clipped"]) for e in mine] == [(e["step"], e["n_clipped"]) for e in one]
             assert [e["min_eig"] for e in mine] == pytest.approx([e["min_eig"] for e in one], rel=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# bound_present and bound_block_factor
+# ---------------------------------------------------------------------------
+
+class Given:
+    """A model that answers with the mobilities it is given: ``M_bar`` for one cell, else ``cells``."""
+
+    def __init__(self, M_bar, cells):
+        self.M_bar, self.cells = M_bar, cells
+
+    def mobility(self, rho, T):
+        M = self.M_bar[None] if rho.shape[-1] == 1 else self.cells
+        return M.permute(1, 2, 0)[None, ..., None]
+
+
+def _bound(M_bar, cells, margin=1.0, present=None, factor=False):
+    n = len(M_bar)
+    M_s, _, info = _bound_stabiliser(Given(M_bar, cells), torch.zeros(1, n, len(cells), 2), torch.zeros(n), None, n, 2,
+                                     margin, None if present is None else torch.tensor(present), factor, True)
+    return M_s, info
+
+
+def _largest(cells, B):
+    return max(float(scipy.linalg.eigh(np.asarray(c), np.asarray(B), eigvals_only=True)[-1]) for c in cells)
+
+
+def test_two_species_by_hand():
+    """Species 0 present, coupling 0.8: its own ratio is 1, both species' is 3.80, and one cell is 3.02 ``B``."""
+    M_bar = torch.tensor([[1.0, 0.08], [0.08, 0.01]], dtype=torch.float64)
+    cell = torch.tensor([[[1.0, 0.0], [0.0, 0.005]]], dtype=torch.float64)
+    r_all = (3.0 + math.sqrt(9.0 - 8.0 * 0.36)) / (4.0 * 0.36)            # of 0.36 x^2 - 1.5 x + 0.5 = 0
+    s = math.sqrt(r_all)
+    B = torch.tensor([[1.0, 0.08 * s], [0.08 * s, 0.01 * r_all]], dtype=torch.float64)
+    M_s, info = _bound(M_bar, cell, present=[True, False])
+    assert info["r_used"] == pytest.approx(r_all, rel=1e-12) and round(r_all, 2) == 3.80
+    assert info["r_present"] == 1.0 and round(info["r_block"], 2) == 3.02 and info["block_factor"] is False
+    assert info["r_block"] == pytest.approx(_largest(cell, B), rel=1e-12)
+    _close(M_s, B, 1e-13)
+    M_f, with_factor = _bound(M_bar, cell, 1.5, present=[True, False], factor=True)
+    assert with_factor["r_block"] == info["r_block"] and with_factor["block_factor"] is True
+    _close(M_f, 1.5 * info["r_block"] * B, 1e-13)
+
+
+def _random_mobilities(seed, n=6, absent=2, cells=60, coupled=True):
+    """``D^1/2 K D^1/2`` with the last ``absent`` species a thousandth of the others and unequal over the cells.
+
+    ``coupled=False``: the coupling of the two groups has the opposite sign in every second cell, so that it is zero in
+    the mean and in no cell.
+    """
+    g = torch.Generator().manual_seed(seed)
+    size = torch.where(torch.arange(n) < n - absent, 1.0, 1e-3).to(torch.float64)
+    A = torch.randn(cells + 1, n, n, dtype=torch.float64, generator=g)
+    K = A[:1] @ A[:1].transpose(-1, -2) + 0.05 * A[1:] @ A[1:].transpose(-1, -2)
+    ripple = 2.0 * torch.rand(cells, n, dtype=torch.float64, generator=g)
+    ripple[:, n - absent:] = ripple[:, n - absent:] ** 6
+    if not coupled:
+        sign = torch.ones(cells, n, dtype=torch.float64)
+        sign[1::2, n - absent:] = -1.0
+        K = K[0::2].repeat_interleave(2, 0) * sign[:, :, None] * sign[:, None, :]
+        ripple = ripple[0::2].repeat_interleave(2, 0)
+    d = (size * ripple).sqrt()
+    M = d[:, :, None] * K * d[:, None, :]
+    return M.mean(0), M, [True] * (n - absent) + [False] * absent
+
+
+@pytest.mark.parametrize("coupled", [True, False])
+def test_the_ratios_are_generalised_eigenvalues_and_the_factor_makes_a_bound(coupled):
+    above, slower = 0, 0
+    for seed in range(12):
+        M_bar, cells, present = _random_mobilities(seed, coupled=coupled)
+        p = torch.tensor(present)
+        q = int(p.sum())
+        plain = _bound(M_bar, cells)[1]
+        M_s, info = _bound(M_bar, cells, 1.25, present)
+        r_p = max(1.0, _largest(cells[:, :q, :q], M_bar[:q, :q]))
+        assert info["r_present"] == pytest.approx(r_p, rel=1e-10) and r_p <= info["r_used"] == plain["r_used"]
+        root = torch.tensor([r_p if there else info["r_used"] for there in present], dtype=torch.float64).sqrt()
+        B = root[:, None] * M_bar * root[None]
+        _close(M_s, 1.25 * B, 1e-10)
+        assert info["r_block"] == pytest.approx(max(1.0, _largest(cells, B)), rel=1e-9)
+        L = torch.linalg.cholesky(M_bar)
+        white = (torch.linalg.solve_triangular(L[:q, :q], M_bar[:q, q:], upper=False), M_bar[q:, q:])
+        c = math.sqrt(float(scipy.linalg.eigh(white[0].T @ white[0], white[1], eigvals_only=True)[-1]))
+        assert info["r_block"] <= 2.0 / (1.0 - c) * (1.0 + 1e-12)
+        M_f, with_factor = _bound(M_bar, cells, 1.25, present, factor=True)
+        assert with_factor["r_block"] == info["r_block"]
+        assert _largest(cells, M_f) <= (1.0 + 1e-9) / 1.25
+        assert float(imex.generalised_ratios(M_s, cells).max()) == pytest.approx(_largest(cells, B) / 1.25, rel=1e-9)
+        if not coupled:
+            assert info["r_block"] <= 2.0 + 1e-12
+            _close(M_f[:q, :q], 1.25 * info["r_block"] * r_p * M_bar[:q, :q], 1e-10)
+        above += info["r_block"] > 1.01
+        slower += info["r_used"] > 1.5 * info["r_present"]
+    assert above >= 6 and slower >= 6                                        # the cases are not trivial
+
+
+def test_an_absent_species_of_exactly_zero_mean_mobility():
+    """``M_bar`` is singular: the floored matrix takes its place, in ``B`` as in ``M_s`` without a mask."""
+    M_bar, cells, present = _random_mobilities(3, n=3, absent=1)
+    M_bar[2], M_bar[:, 2] = 0.0, 0.0
+    cells[:, 2, :2], cells[:, :2, 2] = 0.0, 0.0
+    M_s, info = _bound(M_bar, cells, 1.0, present, factor=True)
+    assert info["floored"] and math.isfinite(info["r_block"]) and bool(torch.isfinite(M_s).all())
+    assert info["r_present"] == pytest.approx(max(1.0, _largest(cells[:, :2, :2], M_bar[:2, :2])), rel=1e-10)
+    assert _largest(cells, M_s) <= 1.0 + 1e-6
+
+
+def test_rows_with_masks_of_their_own_are_the_single_rows():
+    parts = [_random_mobilities(s, n=4, absent=a) for s, a in ((1, 1), (2, 2), (4, 1), (5, 3))]
+    M_bar, cells = torch.stack([p[0] for p in parts]), torch.stack([p[1] for p in parts])
+    masks = [p[2] for p in parts]
+    masks[2] = [True] * 4
+    M_bar[3, 0, 0] = float("inf")
+    for factor in (False, True):
+        M_s, ok, info = imex_diff._bound_rows(M_bar, cells, 1.5, torch.tensor(masks), factor, True)
+        assert ok.tolist() == [True, True, True, False]
+        for b in range(3):
+            want, one = _bound(M_bar[b], cells[b], 1.5, masks[b], factor)
+            _close(M_s[b], want, 1e-11)
+            assert float(info["r_present"][b]) == pytest.approx(one["r_present"], rel=1e-11)
+            assert float(info["r_block"][b]) == pytest.approx(one["r_block"], rel=1e-11)
+        assert float(info["r_block"][2]) == 1.0 and info["r_present"][2] == info["r_used"][2]
+
+
+def _with_absent(h, species, mean=3e-5, cell=(3, 4)):
+    """The state ``h`` (two dimensions) with one species of tiny mean, most of it in one cell."""
+    rho = torch.fft.irfftn(h * 120, s=GRIDS[2], dim=(-2, -1))
+    rho[:, species] = 0.1 * mean
+    rho[(slice(None), species, *cell)] += 0.9 * mean * 120
+    return (torch.fft.rfftn(rho, dim=(-2, -1)) / 120).to(h.dtype)
+
+
+@pytest.mark.parametrize("fp64", [False, True])
+def test_a_mask_of_all_species_changes_no_bit(fp64):
+    model = _model(2, 3, fp64)
+    h, box = _with_absent(_start(model, fp64=fp64), 2), _box(2, fp64)
+    kw = dict(m_stab="bound", refresh_every=2, bound_margin=1.2)
+    want, log = _both(model, h, box, 0.02, 5, **kw)
+    for factor in (False, True):
+        got, more = _both(model, h, box, 0.02, 5, bound_present=torch.ones(3, dtype=torch.bool),
+                          bound_block_factor=factor, **kw)
+        assert torch.equal(got, want)
+        assert more == [{**e, "r_present": e["r_used"], "r_block": 1.0, "block_factor": factor} for e in log]
+
+
+@pytest.mark.parametrize("device", ["cpu", CUDA])
+@pytest.mark.parametrize("fp64", [False, True])
+def test_an_absent_species_no_longer_slows_the_present_ones(fp64, device, monkeypatch):
+    if device == "cuda":
+        _share_hessian(monkeypatch)
+    model = _model(2, 3, fp64, device)
+    h = _with_absent(_start(model, fp64=fp64, device=device), 2)
+    kw = dict(m_stab="bound", refresh_every=1)
+    present = torch.tensor([True, True, False])
+
+    def moved(states):
+        return float((states[1] - states[0])[:2].abs().square().sum().sqrt())
+
+    dt = 5.0                                                             # stiff: the step is set by M_s
+    one = _both(model, h, _box(2, fp64), dt, 1, **kw)[0]
+    apart, log = _both(model, h, _box(2, fp64), dt, 1, bound_present=present, **kw)
+    bound, log_f = _both(model, h, _box(2, fp64), dt, 1, bound_present=present, bound_block_factor=True, **kw)
+    assert log[0]["r_used"] > 20.0 and log[0]["r_present"] < 3.0
+    assert moved(apart) > 5.0 * moved(one) and moved(one) < moved(bound) <= moved(apart)
+    assert log[0]["r_block"] == log_f[0]["r_block"] >= 1.0
+    tol = 1e-9 if fp64 else 1e-4
+    assert log[0]["ratio_after"] == pytest.approx(log[0]["r_block"], rel=tol) or log[0]["r_block"] == 1.0
+    assert log_f[0]["ratio_after"] <= 1.0 + tol
+
+
+def test_the_factor_is_computed_only_where_it_is_read(monkeypatch):
+    asked = []
+    real = imex._block_ratios
+    spy = lambda *a: asked.append(a[-1]) or real(*a)                        # noqa: E731
+    monkeypatch.setattr(imex, "_block_ratios", spy)
+    monkeypatch.setattr(imex_diff, "_block_ratios", spy)
+    model = _model(2, 3)
+    h = _start(model, 2)
+    kw = dict(m_stab="bound", bound_present=torch.tensor([True, False, True]))
+    for factor, log in ((False, None), (False, []), (True, None)):
+        rollout_imex(model, h[:1], _box(2), 1.0, 0.02, 1, bound_block_factor=factor, stabiliser_log=log, **kw,
+                     **SCHEME)
+        rollout_imex_diff(model, h, _box(2).expand(2, 2), 1.0, 0.02, 1, kB=KB, bound_block_factor=factor,
+                          stabiliser_log=log, **kw)
+    assert asked == [False] * 2 + [True] * 4
+
+
+def test_the_gradient_and_the_rows_with_an_absent_species():
+    model, h, loss = _problem(2, 3)
+    h = h.clone()
+    for b, species in ((0, 0), (1, 2)):                  # a small mean with a smooth ripple: the density stays positive
+        h[b, species] = 0.0
+        h[b, species, 0, 0], h[b, species, 1, 1] = 0.03, 0.012
+    kw = dict(bound_present=torch.tensor([[False, True, True], [True, True, False]]), bound_block_factor=True,
+              stabiliser_hessian="psd_total")
+    errors = _worst_error(model, h, loss, **kw)
+    assert max(errors.values()) < 1e-5, errors
+    log = []
+    loss(h, stabiliser_log=log, **kw)
+    assert all(e["r_used"] > 1.2 * e["r_present"] and e["n_clipped"] >= 0 for e in log)
+    log = []
+    with torch.no_grad():
+        both = rollout_imex_diff(model, h, _box(2).expand(2, 2), 1.0, 0.02, 4, kB=KB, m_stab="bound", refresh_every=1,
+                                 row_steps=[2, 4], stabiliser_log=log, **kw)
+    for b, steps in ((0, 2), (1, 4)):
+        want = rollout_imex(model, h[b:b + 1], _box(2), 1.0, 0.02, steps, m_stab="bound", refresh_every=1,
+                            **{**kw, "bound_present": kw["bound_present"][b]}, **SCHEME)
+        _close(both.states[:steps + 1, b], want, 1e-11)
+    assert {tuple(sorted(e)) for e in log} == {tuple(sorted(
+        ["step", "row", "source", "r_raw", "r_used", "margin", "cell", "ratio_min", "ratio_mean", "ratio_max", "cond",
+         "floored", "ratio_after", "r_present", "r_block", "block_factor", "n_clipped", "min_eig"]))}
+
+
+@pytest.mark.parametrize("kw, error, message", [
+    (dict(m_stab="mean", bound_present=torch.tensor([True, False])), ValueError, "m_stab='bound' only"),
+    (dict(bound_block_factor=True), ValueError, "bound_present is None"),
+    (dict(bound_block_factor=1, bound_present=torch.tensor([True, False])), TypeError, "bound_block_factor"),
+    (dict(bound_present=torch.tensor([1, 0])), TypeError, "bool tensor"),
+    (dict(bound_present=[True, False]), TypeError, "bool tensor"),
+    (dict(bound_present=torch.ones(3, dtype=torch.bool)), ValueError, "must be"),
+    (dict(bound_present=torch.zeros(2, dtype=torch.bool)), ValueError, "no present species"),
+])
+def test_a_wrong_mask_is_refused(kw, error, message):
+    model = _model(2, 2)
+    kw = {"m_stab": "bound", **kw}
+    with pytest.raises(error, match=message):
+        rollout_imex(model, _start(model), _box(2), 1.0, 0.02, 1, **kw, **SCHEME)
+    with pytest.raises(error, match=message):
+        rollout_imex_diff(model, _start(model, 2), _box(2).expand(2, 2), 1.0, 0.02, 1, kB=KB, **kw)
