@@ -374,12 +374,12 @@ def test_a_singular_operator_ends_its_row(n, monkeypatch):
     real = imex_diff._Scheme.operators
     singular = torch.eye(n, dtype=torch.float64)
 
-    def operators(self, M_s, W_k, Hb, k2, dt):
+    def operators(self, M_s, W_k, Hb, C, k2, dt):
         if len(Hb) == 2:                               # row 1: dt k^2 M_s H = -I at every k
             M_s = torch.stack([M_s[0], singular])
             W_k, Hb = W_k.clone(), Hb.clone()
             W_k[1], Hb[1] = -singular / (dt[1] * k2[1]), 0.0
-        return real(self, M_s, W_k, Hb, k2, dt)
+        return real(self, M_s, W_k, Hb, C, k2, dt)
 
     monkeypatch.setattr(imex_diff._Scheme, "operators", operators)
     out = rollout_imex_diff(model, h, _box(2).expand(2, 2), 1.0, 0.02, 3, kB=KB, m_stab="mean")

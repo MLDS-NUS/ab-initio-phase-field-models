@@ -109,7 +109,7 @@ declares none. See [functional.md](functional.md#two-dimensions).
 
 ### The stabiliser: `m_stab="bound"`, refreshes and the log
 
-Three keyword arguments of `rollout_imex` extend how `M_s` is frozen. Each is off by default, and a call
+These keyword arguments of `rollout_imex` extend how `M_s` and `H` are frozen. Each is off by default, and a call
 that leaves them off is the scheme above, bit for bit. They are rollout options: `"bound"` is accepted by
 `rollout_imex` only. `Noise.m_stab` still declares `mean` or `max` (and its refusal names those two), and the
 drivers and the CLI pass neither these arguments nor `"bound"`.
@@ -173,6 +173,25 @@ ratios against `M_bar`), `cond` (`M_bar`'s condition number, `inf` if it is not 
 and `ratio_after` (the cells' largest ratio against `M_s`, `r_raw / (bound_margin * r_used)` up to rounding).
 With `None` nothing extra is computed.
 
+**`stabiliser_hessian`.** `H(k) = Hess f_loc(rho_bar) + W(k)` has negative eigenvalues where the uniform state at
+`rho_bar` is unstable. An eigenvalue of `dt k^2 M_s H` can then come close to -1, `A` is nearly singular, and the
+increment of that mode is multiplied by a large number in every step. A smaller `dt` only moves the resonance to
+another `k`. `stabiliser_hessian` replaces `H` by a matrix without negative eigenvalues, in `A` and in the explicit
+term alike. Every eigenvalue of `A` is then at least 1 up to round-off. The step can be written
+`rho + dt A^-1 F(rho)`, so the drift and the states where it vanishes do not change; an unstable mode still grows,
+at the rate of the explicit scheme or slower.
+
+| `stabiliser_hessian` | the negative eigenvalues set to zero | use it when |
+|---|---|---|
+| `None` | none | |
+| `"psd_local"` | those of `Hess f_loc(rho_bar)`, one matrix | `W(k)` has no negative eigenvalue, as for a square gradient `kappa k^2`; a kernel with one is refused |
+| `"psd_total"` | those of `Hess f_loc(rho_bar) + W(k)`, at every `k` | any pair kernel |
+
+The two give different operators: `"psd_local"` damps an unstable mode by its gradient energy, `"psd_total"` treats
+it explicitly. The eigenvalues are taken in float64, and a matrix that has no negative one is left as it is, bit for
+bit. The `stabiliser_log` then also has `n_clipped` (the matrices changed: 0 or 1 for `"psd_local"`, the number of
+half-spectrum modes for `"psd_total"`) and `min_eig` (the smallest eigenvalue before the change).
+
 `aipf.rollout.bound_ratio(model, rho_hat, T, *, clamp_rho=None)` computes the same quantities from one state
 without rolling out: `r_raw`, `r_used`, `cell`, `ratios` (float64 on the grid), `M_bar`, `cond`, `floored` and
 `M_s` at `bound_margin = 1`. A caller can check the states of a `"mean"` run with it: where `r_raw > 2` at a stiff
@@ -194,7 +213,7 @@ training on short rollouts. `rollout_imex`, `rollout_speedup` and `aipf train` d
 | `rho_hat0` | `(B, n, *half spectrum)`, two or three dimensions; its dtype and the model's set the precision |
 | `boxes` | `(B, ndim)`, or `(B, n_steps, ndim)`: entry `i` is the box at the start of step `i + 1`. The mode indices do not change with the box |
 | `T`, `dt` | one number, or one per row |
-| `m_stab`, `bound_margin`, `refresh_every` | as above; `m_stab` is required |
+| `m_stab`, `bound_margin`, `refresh_every`, `stabiliser_hessian` | as above; `m_stab` is required |
 | `row_steps` | `(B,)`: a row stops after that many steps. With `save_every > 1` each must be a saved step |
 | `density_scale` | `(B, n_steps)`: see below |
 | `save_every` | the start state and every `save_every`-th step are returned, and the last |
@@ -209,8 +228,9 @@ agree with the rows run alone to round-off. (On CUDA the first evaluation of a H
 last bit from the next, for either function.)
 
 **What the gradient contains.** It flows through the drift, `W(k)` and `Hess f_loc`, to the parameters and to
-`rho_hat0`. `M_s` is a constant. It enters through `A^-1` alone, so it sets how fast a stiff mode follows, not where
-it settles. A finite difference of the loss that lets `M_s` move measures something else: record it with
+`rho_hat0`. `M_s` is a constant, and so is what `stabiliser_hessian` adds to `H`. They enter through `A^-1` alone, so
+they set how fast a stiff mode follows, not where it settles. A finite difference of the loss that lets them move
+measures something else: record it with
 `record_stabiliser=True` and pass the record as `frozen_stabiliser` to the shifted runs.
 
 **The chemical potential.** `f_local.mu_pointwise` differentiates its nets on a detached copy of the density, which is

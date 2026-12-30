@@ -22,8 +22,8 @@ from aipf.solve.precision import working_dtypes
 from aipf.spectral import CHANNEL_LAST, CHANNEL_SECOND, DC, MATRIX_LAST, exact_mode_indices, k_squared, model_ndim
 
 from .imex import (_STABILIZER_RTOL, BOUND, BOUND_RIDGE, StabiliserRefused, _bound_record, _bound_stabiliser,
-                   _check_bound_margin, _check_refresh_every, _identity, _inverse,
-                   _require_pair_kernel, _scheme_ops, _stabilizer_hook)
+                   _check_bound_margin, _check_kernel_psd, _check_refresh_every, _check_stabiliser_hessian,
+                   _identity, _inverse, _require_pair_kernel, _scheme_ops, _stabilizer_hook, psd_correction)
 from .noise import in_matrix_batches, largest_eigenvalues, max_norm_mobility
 
 #: ``DiffRollout.fail_kind``: the row took every step it was asked for,
@@ -37,9 +37,11 @@ NON_FINITE_STATE = 2
 @dataclass(frozen=True)
 class StabiliserRecord:
     """What the gradient treats as constant, for every step. ``M_s``: ``(n_steps, B, n, n)``, zero after a row's
-    end and NaN where it was refused."""
+    end and NaN where it was refused. ``correction``: what ``stabiliser_hessian`` added to ``H``, ``(n_steps, B, n,
+    n)`` for ``"psd_local"`` and ``(n_steps, B, *half spectrum, n, n)`` for ``"psd_total"``; ``None`` without it."""
 
     M_s: torch.Tensor
+    correction: Optional[torch.Tensor] = None
 
 
 @dataclass(frozen=True)
@@ -122,16 +124,20 @@ def _scale_path(density_scale, B: int, n_entries: int, real: torch.dtype,
     return t.to(device), [False] + (t[:, 1:] != t[:, :-1]).any(0).tolist()
 
 
-def _check_frozen(frozen, shape, real: torch.dtype, device) -> Optional[torch.Tensor]:
+def _check_frozen(frozen, shape, C_shape, real: torch.dtype, device) -> tuple:
+    """``(M_s, correction)`` of a record, each ``None`` where the call has none; a record of another shape, or with a
+    ``correction`` where ``stabiliser_hessian`` is off (or the reverse), is refused."""
     if frozen is None:
-        return None
+        return None, None
     if not isinstance(frozen, StabiliserRecord):
         raise TypeError(f"frozen_stabiliser must be the StabiliserRecord of an earlier call, got "
                         f"{type(frozen).__name__}")
-    if tuple(frozen.M_s.shape) != shape:
-        raise ValueError(f"frozen_stabiliser holds M_s {tuple(frozen.M_s.shape)}, this call needs "
-                         f"(n_steps, B, n, n) = {shape}")
-    return frozen.M_s.detach().to(device=device, dtype=real)
+    have = [None if t is None else tuple(t.shape) for t in (frozen.M_s, frozen.correction)]
+    if have != [shape, C_shape]:
+        raise ValueError(f"frozen_stabiliser holds M_s {have[0]} and correction {have[1]}; with these fields, "
+                         f"n_steps and stabiliser_hessian the call needs {shape} and {C_shape}")
+    return tuple(None if t is None else t.detach().to(device=device, dtype=real)
+                 for t in (frozen.M_s, frozen.correction))
 
 
 def _check_model(model, m_stab) -> None:
@@ -226,7 +232,9 @@ class _Scheme:
     """What every step reads: the model, its operator set and the run's dtypes. The leading axis of every argument is
     the ``b`` rows that are still running."""
 
-    def __init__(self, model, rho_hat0: torch.Tensor, ndim: int, real: torch.dtype, cplx: torch.dtype):
+    def __init__(self, model, rho_hat0: torch.Tensor, ndim: int, real: torch.dtype, cplx: torch.dtype,
+                 stabiliser_hessian: Optional[str]):
+        self.stabiliser_hessian = stabiliser_hessian
         self.model, self.ndim, self.real, self.cplx = model, ndim, real, cplx
         self.n = int(rho_hat0.shape[1])
         self.ops = _scheme_ops(model, rho_hat0, self.n, ndim, real, rho_hat0.device)
@@ -275,9 +283,23 @@ class _Scheme:
         kmag = torch.sqrt(k_squared(self.ops.k_axes(boxes)))[:, 0]
         return (kmag * kmag).unsqueeze(-1).unsqueeze(-1), self.model.kernel.w_hat(kmag)
 
-    def operators(self, M_s, W_k, Hb, k2, dt) -> Tuple[torch.Tensor, torch.Tensor]:
-        """``(A^-1, dt k^2 M_s H)``, ``H = W_hat(k) + Hb``."""
+    def correction(self, Hb, W_k) -> Tuple[torch.Tensor, List[dict]]:
+        """What ``stabiliser_hessian`` adds to ``H``, a constant, and each row's entries for the log."""
+        H = Hb if self.stabiliser_hessian == "psd_local" else self.hessian(W_k, Hb, None)
+        C, clipped, lowest = psd_correction(H)
+        count, lowest = clipped.reshape(len(Hb), -1).sum(-1), lowest.reshape(len(Hb), -1).amin(-1)
+        return C, [{"n_clipped": c, "min_eig": e} for c, e in zip(count.tolist(), lowest.tolist())]
+
+    def hessian(self, W_k, Hb, C) -> torch.Tensor:
+        """``H = W_hat(k) + Hb``, plus the correction ``C`` at its place."""
+        if C is not None and self.stabiliser_hessian == "psd_local":
+            Hb, C = Hb + C, None
         H_k = W_k + Hb.view(-1, *self.cell, self.n, self.n)
+        return H_k if C is None else H_k + C
+
+    def operators(self, M_s, W_k, Hb, C, k2, dt) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(A^-1, dt k^2 M_s H)``."""
+        H_k = self.hessian(W_k, Hb, C)
         dtL = self.per_row(dt, 2) * k2 * torch.einsum("bij,b...jk->b...ik", M_s, H_k)
         return _inverse_rows(self.eye + dtL).to(self.cplx), dtL.to(self.cplx)
 
@@ -288,11 +310,11 @@ class _Scheme:
         rhs = uh + self.per_row(dt, 2) * Fh + MH @ uh
         return hermitianize((A_inv @ rhs).squeeze(-1).permute(*CHANNEL_SECOND[self.ndim]), self.ops)
 
-    def whole_step(self, u, boxes, T, dt, M_s, Hb) -> torch.Tensor:
+    def whole_step(self, u, boxes, T, dt, M_s, Hb, C) -> torch.Tensor:
         """One step from its inputs alone, for ``checkpoint``."""
         with self.reading():
             k2, W_k = self.wavevectors(boxes)
-            return self.advance(u, boxes, T, dt, *self.operators(M_s, W_k, Hb, k2, dt))
+            return self.advance(u, boxes, T, dt, *self.operators(M_s, W_k, Hb, C, k2, dt))
 
     @torch.no_grad()
     def freeze(self, u, T, m_stab, margin, log: bool) -> Tuple[torch.Tensor, torch.Tensor, List[dict]]:
@@ -337,7 +359,8 @@ class _Scheme:
 
 def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt, n_steps: int, *, kB: float,
                       m_stab, bound_margin: Optional[float] = None, refresh_every: Optional[int] = None,
-                      row_steps=None, density_scale: Optional[torch.Tensor] = None, save_every: int = 1,
+                      row_steps=None, density_scale: Optional[torch.Tensor] = None,
+                      stabiliser_hessian: Optional[str] = None, save_every: int = 1,
                       checkpoint: bool = False, stabiliser_log: Optional[list] = None,
                       record_stabiliser: bool = False,
                       frozen_stabiliser: Optional[StabiliserRecord] = None) -> DiffRollout:
@@ -345,16 +368,16 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
     dimensions, with gradients while they are on. ``T`` and ``dt`` are one number or one per row. ``boxes`` is
     ``(B, ndim)``, or ``(B, n_steps, ndim)``, whose entry ``i`` is the box of step ``i + 1``, the one at its start;
     the mode indices do not change with the box. ``m_stab`` (``"mean"``, ``"max"`` or ``"bound"``), ``bound_margin``
-    and ``refresh_every`` are those of :func:`~aipf.rollout.imex.rollout_imex`. ``Hess f_loc`` and ``W_hat`` follow
+    ``refresh_every`` and ``stabiliser_hessian`` are those of :func:`~aipf.rollout.imex.rollout_imex`. ``Hess f_loc`` and ``W_hat`` follow
     the density scale and the box at every step; ``M_s`` follows ``refresh_every`` alone.
 
     ``density_scale`` ``(B, n_steps)``: the step from ``rho`` runs on the density ``s rho`` and its result is divided
     by ``s``, with ``k = 0`` written back, for a state kept per reference volume while the model reads the density in
     the actual one. ``row_steps`` ``(B,)``: a row stops after that many steps. ``checkpoint``: recompute each step in
     the backward pass, which saves memory. ``stabiliser_log``, a list, receives the dict of ``rollout_imex`` with the
-    row's index as ``row`` for every ``M_s`` computed. ``record_stabiliser`` returns ``M_s`` of every step, and
-    ``frozen_stabiliser``, such a record, is used in its place: a finite difference then measures the derivative
-    that the gradient takes, in which ``M_s`` is constant.
+    row's index as ``row`` for every ``M_s`` computed. ``record_stabiliser`` returns ``M_s`` and the correction of
+    ``stabiliser_hessian`` for every step, and ``frozen_stabiliser``, such a record, is used in their place: a finite
+    difference then measures the derivative that the gradient takes, in which both are constant.
 
     A row whose ``M_s`` is refused or whose state is not finite ends there; its states so far are kept and the other
     rows go on (:class:`DiffRollout`). There is no noise, no density guard and no external field. A model with a
@@ -363,6 +386,7 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
     _check_model(model, m_stab)
     margin = _check_bound_margin(m_stab, bound_margin, None)
     refresh_every = _check_refresh_every(refresh_every)
+    stabiliser_hessian = _check_stabiliser_hessian(stabiliser_hessian)
     if stabiliser_log is not None and not isinstance(stabiliser_log, list):
         raise TypeError(f"stabiliser_log must be None or a list, got {type(stabiliser_log).__name__}")
     n_steps, save_every = _count(n_steps, "n_steps"), _count(save_every, "save_every")
@@ -379,19 +403,31 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
     T_all = torch.tensor(T_row, dtype=real, device=device)
     dt_all = torch.tensor(dt_row, dtype=real, device=device)
     kBT_all = torch.tensor([kB * t for t in T_row], dtype=real, device=device)
-    frozen = _check_frozen(frozen_stabiliser, (n_steps, B, n, n), real, device)
-    record = torch.zeros((n_steps, B, n, n), dtype=real, device=device) if record_stabiliser else None
+    M_shape = (n_steps, B, n, n)
+    C_shape = {None: None, "psd_local": M_shape,
+               "psd_total": (n_steps, B, *rho_hat0.shape[2:], n, n)}[stabiliser_hessian]
+    frozen, frozen_C = _check_frozen(frozen_stabiliser, M_shape, C_shape, real, device)
+    record = record_C = None
+    if record_stabiliser:
+        record = torch.zeros(M_shape, dtype=real, device=device)
+        record_C = None if C_shape is None else torch.zeros(C_shape, dtype=real, device=device)
 
-    scheme = _Scheme(model, rho_hat0, ndim, real, cplx)
+    scheme = _Scheme(model, rho_hat0, ndim, real, cplx, stabiliser_hessian)
     steps_ok, fail_kind = list(last), [COMPLETED] * B
     rows, state = list(range(B)), rho_hat0          # the running rows, ascending, and their states
     saved = [rho_hat0]
-    M_s = None
+    M_s = C = None
+    entries: List[dict] = []                        # log entries whose H is not built yet
 
     def index(positions) -> torch.Tensor:
         return torch.tensor(positions, dtype=torch.long, device=device)
 
     with scheme.reading():
+        if stabiliser_hessian == "psd_local":
+            # a check of the model: at the first boxes, and at the smallest ones, whose wavenumbers reach farthest
+            for box in (box_path[:, 0], box_path.amin(1))[:2 if any(box_moved) else 1]:
+                with torch.no_grad():
+                    _check_kernel_psd(scheme.wavevectors(box)[1])
         for step in range(1, n_steps + 1):
             i = step - 1
             keep = [j for j, b in enumerate(rows) if last[b] >= step]
@@ -412,29 +448,43 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                 if new_M:
                     if frozen is not None:
                         M_s = frozen[i, at]
-                        ok, entries = torch.isfinite(M_s).flatten(1).all(-1), []
+                        ok = torch.isfinite(M_s).flatten(1).all(-1)
                     else:
                         M_s, ok, entries = scheme.freeze(u, T_t, m_stab, margin, stabiliser_log is not None)
                     if record is not None:
                         record[i, at] = M_s
                     good = ok.tolist()
-                    if stabiliser_log is not None:
-                        stabiliser_log.extend({"step": i, "row": b, **e} for b, e, g in zip(rows, entries, good) if g)
+                    entries = [{"step": i, "row": b, **e} for b, e, g in zip(rows, entries, good) if g]
                     bad = [j for j, g in enumerate(good) if not g]
                     kind = REFUSED_STABILISER
                 elif record is not None:
                     record[i, at] = M_s
                 if not bad:
-                    if step == 1 or stale or scale_moved[i]:
+                    first = step == 1 or stale
+                    recompute = checkpoint and torch.is_grad_enabled()
+                    if first or scale_moved[i]:
                         Hb = _hessian_rows(model, scheme.mean(u), kBT_all[at])
-                    if checkpoint and torch.is_grad_enabled():
-                        out = _checkpoint(scheme.whole_step, u, box, T_t, dt_t, M_s, Hb, use_reentrant=False,
+                    if not recompute and (first or box_moved[i]):
+                        k2, W_k = scheme.wavevectors(box)
+                    if frozen_C is not None:
+                        C = frozen_C[i, at]
+                    elif stabiliser_hessian is not None and (
+                            first or scale_moved[i] or (box_moved[i] and stabiliser_hessian == "psd_total")):
+                        with torch.no_grad():
+                            C, clipped = scheme.correction(Hb, scheme.wavevectors(box)[1] if recompute else W_k)
+                    if record_C is not None:
+                        record_C[i, at] = C
+                    if entries:
+                        if stabiliser_hessian is not None:
+                            entries = [{**e, **c} for e, c in zip(entries, clipped)]
+                        stabiliser_log.extend(entries)
+                        entries = []
+                    if recompute:
+                        out = _checkpoint(scheme.whole_step, u, box, T_t, dt_t, M_s, Hb, C, use_reentrant=False,
                                           preserve_rng_state=False)
                     else:
-                        if step == 1 or stale or box_moved[i]:
-                            k2, W_k = scheme.wavevectors(box)
-                        if step == 1 or stale or box_moved[i] or scale_moved[i] or new_M:
-                            A_inv, MH = scheme.operators(M_s, W_k, Hb, k2, dt_t)
+                        if first or box_moved[i] or scale_moved[i] or new_M:
+                            A_inv, MH = scheme.operators(M_s, W_k, Hb, C, k2, dt_t)
                         out = scheme.advance(u, box, T_t, dt_t, A_inv, MH)
                     if not scheme.read_mu:
                         raise TypeError(
@@ -465,4 +515,4 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                     saved.append(zero.index_copy(0, index(rows), state) if rows else zero)
     return DiffRollout(states=torch.stack(saved), steps_ok=torch.tensor(steps_ok, device=device),
                        fail_kind=torch.tensor(fail_kind, device=device),
-                       stabiliser=None if record is None else StabiliserRecord(record))
+                       stabiliser=None if record is None else StabiliserRecord(record, record_C))

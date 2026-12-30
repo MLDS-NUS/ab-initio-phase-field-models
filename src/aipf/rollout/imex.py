@@ -55,6 +55,11 @@ BOUND_RIDGE = 1e-12
 _BOUND_WARN_R = 1e6
 
 
+#: The opt-in ``stabiliser_hessian``: the ``H`` of the frozen operator with its negative eigenvalues set to zero,
+#: those of ``Hess f_loc(rho_bar)`` before ``W_hat(k)`` is added, or those of the sum at every ``k``.
+STABILISER_HESSIANS = ("psd_local", "psd_total")
+
+
 class StabiliserRefused(ValueError):
     """``M_s`` cannot be built from this state; what :func:`_bound_stabiliser` raises."""
 
@@ -395,6 +400,66 @@ def local_hessian(model, rho_bar: torch.Tensor, kBT: float) -> torch.Tensor:
     return H.detach()
 
 
+def _check_stabiliser_hessian(value) -> Optional[str]:
+    if value is not None and value not in STABILISER_HESSIANS:
+        raise ValueError(f"stabiliser_hessian must be None or one of {list(STABILISER_HESSIANS)}, got {value!r}")
+    return value
+
+
+@torch.no_grad()
+def psd_correction(H: torch.Tensor) -> tuple:
+    """``(C, clipped, lowest)`` of the symmetric matrices ``H`` ``(..., n, n)``: ``H + C`` is ``H`` with its negative
+    eigenvalues set to zero, ``C = V (max(lambda, 0) - lambda) V^T``, computed in float64 and returned in ``H``'s
+    dtype without a graph. ``C`` is zero where ``H`` has no negative eigenvalue beyond the round-off of float64
+    (``clipped`` ``(...,)`` is ``False``). ``lowest`` ``(...,)`` is ``H``'s smallest eigenvalue, float64. A matrix that
+    is not finite is left alone, ``lowest`` NaN."""
+    n = int(H.shape[-1])
+    X = H.detach().to(torch.float64)
+    X = 0.5 * (X + X.transpose(-1, -2))
+    finite = torch.isfinite(X).flatten(-2).all(-1)
+    X = torch.where(finite[..., None, None], X, torch.zeros_like(X))
+
+    def eigh(x):                                          # eigenvalues in the first row, eigenvectors below
+        lam, V = torch.linalg.eigh(x)
+        return torch.cat([lam.unsqueeze(-2), V], dim=-2)
+
+    out = in_matrix_batches(eigh, X)
+    lam, V = out[..., 0, :], out[..., 1:, :]
+    clipped = lam[..., 0] < -n * torch.finfo(torch.float64).eps * lam.abs().amax(-1)
+    C = (V * (-lam).clamp(min=0.0).unsqueeze(-2)) @ V.transpose(-1, -2)
+    C = torch.where(clipped[..., None, None], C, torch.zeros_like(C)).to(H.dtype)
+    return C, clipped, torch.where(finite, lam[..., 0], torch.full_like(lam[..., 0], float("nan")))
+
+
+@torch.no_grad()
+def _check_kernel_psd(W_k: torch.Tensor) -> None:
+    """Refuse ``"psd_local"`` for a ``W_hat(k)`` with a negative eigenvalue: ``H`` could then still have one."""
+    W = W_k.detach().to(torch.float64)
+    W = 0.5 * (W + W.transpose(-1, -2))
+    lam = in_matrix_batches(torch.linalg.eigvalsh, torch.where(torch.isfinite(W), W, torch.zeros_like(W)))
+    if bool((lam[..., 0] < -_STABILIZER_RTOL * lam.abs().amax(-1)).any()):
+        raise ValueError(
+            f"stabiliser_hessian='psd_local' needs a kernel whose W_hat(k) has no negative eigenvalue, and this one "
+            f"has {float(lam.min())!r}; use 'psd_total', which clips Hess f_loc + W_hat(k) at every k")
+
+
+def _frozen_hessian(model, W_k: torch.Tensor, rho_bar: torch.Tensor, kBT: float,
+                    stabiliser_hessian: Optional[str]) -> tuple:
+    """``(H_k, extra)``: the ``H`` of the frozen operator and what ``stabiliser_log`` says about it (``{}`` without
+    ``stabiliser_hessian``)."""
+    Hb = local_hessian(model, rho_bar, kBT)
+    if stabiliser_hessian is None:
+        return W_k + Hb, {}
+    if stabiliser_hessian == "psd_local":
+        C, clipped, lowest = psd_correction(Hb)
+        H_k = W_k + (Hb + C)
+    else:
+        H_k = W_k + Hb
+        C, clipped, lowest = psd_correction(H_k)
+        H_k = H_k + C
+    return H_k, {"n_clipped": int(clipped.sum()), "min_eig": float(lowest.min())}
+
+
 def _mean_density(rho_hat: torch.Tensor, ndim: int) -> torch.Tensor:
     """``rho_bar``: the state's ``k = 0`` mode, real, ``(n,)``."""
     if ndim == 2:
@@ -510,7 +575,8 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
                  depth: Optional[float] = None,
                  bound_margin: Optional[float] = None,
                  refresh_every: Optional[int] = None,
-                 stabiliser_log: Optional[list] = None) -> torch.Tensor:
+                 stabiliser_log: Optional[list] = None,
+                 stabiliser_hessian: Optional[str] = None) -> torch.Tensor:
     """Advance one field ``rho_hat0`` ``(1, n, Gx, Gy, Gzr)`` in box ``(3,)`` at scalar ``T``; returns the
     saved states ``(n_saved, n, Gx, Gy, Gzr)`` on the CPU. ``noise=None`` is deterministic; otherwise a
     dict with ``kBT_noise``, ``noise_scale``, ``noise_mode``, ``sigma_noise``, ``noise_eval``,
@@ -536,8 +602,15 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
     of ``N`` steps chained on the last state, and the saved frames are the steps this call's ``save_every``
     picks on the global step count. ``stabiliser_log``, a list, receives one dict per freeze (``step``,
     ``source``, and for ``"bound"`` ``r_raw``, ``r_used``, ``margin``, ``cell``, ``ratio_min`` / ``_mean`` /
-    ``_max`` against ``M(rho_bar)``, ``cond``, ``floored`` and ``ratio_after`` against ``M_s``)."""
+    ``_max`` against ``M(rho_bar)``, ``cond``, ``floored`` and ``ratio_after`` against ``M_s``).
+
+    ``stabiliser_hessian`` sets the negative eigenvalues of the frozen ``H`` to zero (:func:`psd_correction`), in
+    ``A`` and in the explicit term alike, so that no eigenvalue of ``A`` falls below 1 whatever ``dt``: those of
+    ``Hess f_loc(rho_bar)`` for ``"psd_local"``, which needs a ``W_hat(k)`` without any, those of
+    ``Hess f_loc(rho_bar) + W_hat(k)`` at every ``k`` for ``"psd_total"``. The drift and the steady states stay. The
+    log then also has ``n_clipped`` and ``min_eig``."""
     _require_pair_kernel(model)
+    stabiliser_hessian = _check_stabiliser_hessian(stabiliser_hessian)
     hook = _stabilizer_hook(model, m_stab)
     bound_margin = _check_bound_margin(m_stab, bound_margin, hook)
     refresh_every = _check_refresh_every(refresh_every)
@@ -584,7 +657,7 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
                     mass_restore, noise, generator, w_scale, hook,
                     ndim=ndim, depth=depth, real=real, cplx=cplx,
                     bound_margin=bound_margin, refresh_every=refresh_every,
-                    stabiliser_log=stabiliser_log)
+                    stabiliser_log=stabiliser_log, stabiliser_hessian=stabiliser_hessian)
 
 
 def _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
@@ -648,9 +721,8 @@ def _run(model, rho_hat, boxes, T_t, kBT, rho_bar, n, dt, n_steps, save_every,
          depth: Optional[float] = None, real: torch.dtype = torch.float32,
          cplx: torch.dtype = torch.complex64, bound_margin: Optional[float] = None,
          refresh_every: Optional[int] = None,
-         stabiliser_log: Optional[list] = None) -> torch.Tensor:
+         stabiliser_log: Optional[list] = None, stabiliser_hessian: Optional[str] = None) -> torch.Tensor:
     device = rho_hat.device
-    Hb = local_hessian(model, rho_bar, kBT)
     # float64: every buffer float64, the mode indices exact integers; float32: the set it always was.
     ops = _scheme_ops(model, rho_hat, n, ndim, real, device)
     N = math.prod(ops.grid)
@@ -659,9 +731,13 @@ def _run(model, rho_hat, boxes, T_t, kBT, rho_bar, n, dt, n_steps, save_every,
     kmag = torch.sqrt(k_squared(ks))[:, 0]
     k2 = (kmag * kmag).unsqueeze(-1).unsqueeze(-1)
     W_k = model.kernel.w_hat(kmag)
-    H_k = W_k + Hb
+    if stabiliser_hessian == "psd_local":
+        _check_kernel_psd(W_k)
+    H_k, extra = _frozen_hessian(model, W_k, rho_bar, kBT, stabiliser_hessian)
     M_s = _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
                            bound_margin, stabiliser_log, 0)
+    if stabiliser_log is not None:
+        stabiliser_log[-1].update(extra)
 
     frac = filt = amp = amp_floor = None
     if noise is not None:
@@ -686,9 +762,11 @@ def _run(model, rho_hat, boxes, T_t, kBT, rho_bar, n, dt, n_steps, save_every,
             now = _mean_density(rho_hat, ndim)
             if not torch.equal(now, rho_bar):
                 rho_bar = now
-                H_k = W_k + local_hessian(model, rho_bar, kBT)
+                H_k, extra = _frozen_hessian(model, W_k, rho_bar, kBT, stabiliser_hessian)
             M_s = _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
                                    bound_margin, stabiliser_log, step - 1)
+            if stabiliser_log is not None:
+                stabiliser_log[-1].update(extra)
             A_inv, MH, A_pred_inv, MH_pred = _operators(M_s, H_k, k2, dt, n, device, real,
                                                         cplx, frac)
         F_hat = model(rho_hat, boxes, T_t)
