@@ -11,13 +11,21 @@ a uniform mixture of two or more species and collects them in two tables, one ro
 The training reads them with `AnchorTables.load` ([training.md](training.md#anchor-tables)). The method
 is fixed. A system chooses the numbers of one `AnchorProcedure`, never the method.
 
-> **Look at `S_cc(k)` before you trust a new system.** The method holds only if `S_cc(k)` is largest at `k = 0`
-> and falls with `k` over the shells below `structure_k_max`. A mixture that prefers unlike neighbours can have an
-> `S_cc(k)` that rises from `k = 0`. The fit cannot follow such a curve and gives no error: it returns `L = 0` and
-> a flat average, with `S_cc(0)` too high and `gamma` too low. So **`L` at zero together with a rising curve means
-> that `S_cc(0)` is not measured.** `L` is the column `Scc0_L`; for three or more species, look for an eigenvalue
-> at zero. The solver ends at a very small number, not at an exact zero. `L` at zero alone is no fault: an ideal
-> mixture has a flat curve, and about half of its noisy fits give it.
+> **Look at `S_cc(k)` before you trust a new system, and choose `structure_order` by it.** `S_cc(0)` comes from a fit
+> to the shells below `structure_k_max`, and the fitted curve must follow them.
+>
+> - **Order 1** can only fall with `k`. If `S_cc(k)` rises from `k = 0`, as it can when unlike neighbours are
+>   preferred, the fit gives no error: it returns `L = 0` and a flat average, with `S_cc(0)` too high and `gamma` too
+>   low. So **in order 1, `L` at zero together with a rising curve means that `S_cc(0)` is not measured.** `L` is the
+>   column `Scc0_L`; for three or more species, look for an eigenvalue at zero. The solver ends at a very small
+>   number, not at an exact zero. `L` at zero alone is no fault: an ideal mixture has a flat curve, and about half of
+>   its noisy fits give it.
+> - **Order 2** has one more term, `k^4 Q`, and `L` and `Q` may have either sign. It can rise or fall from `k = 0`, and
+>   `L` at zero says nothing about the fit. The price is noise: `gamma` of a single run scatters more.
+>
+> Order 1 can also be wrong for a curve that falls, if its shape is another one. Draw both fitted curves, from the
+> `A`, `L` and `Q` that `fit_concentration_zero` returns, over the measured points and their scatter between runs.
+> Choose the order from `S_cc(k)` alone, never by how well `gamma` agrees with other data.
 
 ## The procedure
 
@@ -55,19 +63,24 @@ atoms of species `a`, at the wavevectors `k = 2 pi n / L` of the box ([data.md](
 4. **Fit to zero wavenumber.** Over the shells `0 < k < structure_k_max` (the limit itself is left out), fit
 
    $$
-   S_{cc}(k) = \left[ A + k^2 L \right]^{-1}, \qquad S_{cc}(0) = A^{-1},
+   S_{fit}(k) = \left[ A + k^2 L \right]^{-1} \ (\mathrm{order\ 1}) \quad \mathrm{or} \quad
+   \left[ A + k^2 L + k^4 Q \right]^{-1} \ (\mathrm{order\ 2}), \qquad S_{cc}(0) = A^{-1} .
    $$
 
-   with `A` positive definite (all its eigenvalues are above zero) and `L` positive semi-definite (its
-   eigenvalues are zero or above). The fit is least squares in `S_cc`, not in its inverse. The residual of a
-   shell with `n_s` modes is
+   `A` is positive definite (all its eigenvalues are above zero). In order 1, `L` is positive semi-definite (its
+   eigenvalues are zero or above). In order 2, `L` and `Q` are symmetric and their eigenvalues may have either sign;
+   the fitted inverse must be positive definite at every shell of the fit. The fit is least squares in `S_cc`, not in
+   its inverse. The residual of a shell with `n_s` modes is
 
    $$
-   n_s\, R \left( S_{cc}(k) - \left[ A + k^2 L \right]^{-1} \right) R, \qquad R = S_{id}^{-1/2},
+   n_s\, R \left( S_{cc}(k) - S_{fit}(k) \right) R, \qquad R = S_{id}^{-1/2},
    $$
 
-   and its squares are summed over all matrix elements. For two species this is the fit of
-   `a / (1 + b k^2)` with `a, b >= 0`.
+   and its squares are summed over all matrix elements. For two species, order 1 is the fit of `a / (1 + b k^2)`
+   with `a, b >= 0`. The misfit of order 2 is never above that of order 1.
+
+   In order 2 the best `A` may have an eigenvalue at or below zero. Then `S_cc(0)` is infinite. This is a result and
+   no failed fit: the smallest `gamma` of the next step is set to 0, so the run is unstable.
 5. **Class of a run.** The stability of the mixture is measured by
 
    $$
@@ -115,6 +128,7 @@ system. The tables do not store it, so record it beside them.
 | field | meaning | unit | step | example |
 |---|---|---|---|---|
 | `window_start` | fraction of the frames dropped from the start | none | 1 | 0.5 |
+| `structure_order` | 1 or 2: the fitted inverse goes up to `k^2` or `k^4` | none | 4 | 2 |
 | `structure_k_max` | the fit of `S_cc(0)` reads the shells below it | 1/length | 4, 8 | 0.9 1/Angstrom |
 | `mixed_min` | a run is mixed from this `gamma_1` up | none | 5 | 0.15 |
 | `unstable_max` | a run is unstable from this `gamma_1` down | none | 5 | 0.05 |
@@ -127,9 +141,10 @@ The last column is an example for liquid metals, not a default. Checks before yo
 
 - **The time between frames.** `lags` are in frames: the example values belong to a frame interval of 0.02 ps.
   All runs measured with one `AnchorProcedure` need the same frame interval.
-- **Shells below `structure_k_max`.** The fit needs at least three and should have ten or more. A noisy curve
-  with about four shells can have two minima, and `gamma` then depends on where the solver starts. A larger
-  box has more shells.
+- **Shells below `structure_k_max`.** The fit needs at least three in order 1 and five in order 2, and should have
+  ten or more. In order 1 a noisy curve with about four shells can have two minima, and `gamma` then depends on where
+  the solver starts. In order 2 a noisy curve with five to seven shells can give an infinite `S_cc(0)` for a stable
+  mixture. A larger box has more shells.
 - **`min_lag` against the time between frames.** If it leaves fewer than three lags, `run_mobility` uses all lags
   and gives no message.
 
@@ -152,7 +167,7 @@ kB = 8.617333262e-5            # eV/K
 frame_interval = 0.02          # ps between frames
 reference_rule = "time_mean"   # the rule the mode labels were chosen under
 procedure = AnchorProcedure(
-    window_start=0.5, structure_k_max=0.9, mixed_min=0.15, unstable_max=0.05, agreement=0.8,
+    window_start=0.5, structure_order=2, structure_k_max=0.9, mixed_min=0.15, unstable_max=0.05, agreement=0.8,
     lags=tuple(range(1, 11)), min_lag=0.06, extrapolation_k_max=1.5)
 
 anchors = []
@@ -217,9 +232,14 @@ other keys.
 ## What is refused or reported
 
 - **A failed fit** is never silent. For a run, a warning is logged, `StateAnchor.failed_runs` holds its index and the
-  reason, and the column `n_failed_fits` counts it. If the fit of the average fails, `Scc0`, `Scc0_sigma`, `Scc0_L`
-  and `gamma` of the row are `NaN`, `Scc0_converged` is false, and a warning names the row. If that state is mixed,
-  the row still anchors `L_M` and `L_S`, but not `L_bulk`.
+  reason, and the column `n_failed_fits` counts it. If the fit of the average fails, `Scc0`, `Scc0_sigma`, `Scc0_L`,
+  `Scc0_Q` and `gamma` of the row are `NaN`, `Scc0_converged` is false, and a warning names the row. If that state is
+  mixed, the row still anchors `L_M` and `L_S`, but not `L_bulk`.
+- **An infinite `S_cc(0)`** (order 2) is not counted as a failed fit. If the average of the runs has one, `Scc0` and
+  `Scc0_sigma` of the row are `NaN`, `gamma` starts with 0, `Scc0_converged` is true, and a warning names the row. The
+  row does not anchor `L_bulk`.
+- **A fit that is infinite between two shells** (order 2) is reported, not refused: the fitted inverse is positive at
+  the shells but not between them. A warning names the state and the runs. Look at `S_cc(k)`.
 - **Impossible input** is refused, with the first bad entry in the message: mode labels that are not whole numbers
   (wavevectors, for example), a covariance that no amplitudes can have, a zero count for a species whose `S_ab(k)`
   is not zero, and an `S_cc(k)` below `structure_k_max` with a negative eigenvalue.
@@ -254,12 +274,13 @@ other keys.
 | structure | `n_modes` | `(rows, shells)` | - | number of modes of each shell in one run |
 | structure | `S_k` | `(rows, shells, n, n)` | 1/length^3 | the average `S_ab(k)`, for every shell that all runs have |
 | structure | `Scc0`, `Scc0_sigma` | `(rows,)`; `(rows, n-1, n-1)` if `n > 2` | - | `S_cc(0)` and the error of its fit |
-| structure | `Scc0_L` | as `Scc0` | length^2 | the fitted `L`; at zero, look at the curve (top of this page) |
+| structure | `Scc0_L` | as `Scc0` | length^2 | the fitted `L`; order 1: at zero, look at the curve (page top) |
+| structure | `Scc0_Q` | as `Scc0` | length^4 | the fitted `Q`; zero in order 1 |
 | structure | `gamma` | `(rows, n-1)` | - | `gamma` of the average, ascending |
 | structure | `Scc0_n_shells`, `Scc0_converged` | `(rows,)` | - | the shells fitted, and whether the fit succeeded |
 
 States of every class have a row. Unused places are `NaN`: the shell columns beyond the last shell of a row, and
-`Scc0`, `Scc0_sigma`, `Scc0_L` and `gamma` beyond the species present. Take care with two columns:
+`Scc0`, `Scc0_sigma`, `Scc0_L`, `Scc0_Q` and `gamma` beyond the species present. Take care with two columns:
 
 - **`Scc0_sigma` is the error of the fit alone**, and no training weight. It assumes that the noise of a shell
   goes as `1 / n_s`. It is smaller than the scatter between independent runs, most of all near the instability:
