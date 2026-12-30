@@ -55,6 +55,10 @@ BOUND_RIDGE = 1e-12
 _BOUND_WARN_R = 1e6
 
 
+class StabiliserRefused(ValueError):
+    """``M_s`` cannot be built from this state; what :func:`_bound_stabiliser` raises."""
+
+
 def _require_pair_kernel(model) -> None:
     if not (hasattr(model, "kernel") and hasattr(model.kernel, "w_hat")
             and hasattr(model, "f_local")
@@ -226,29 +230,29 @@ def _bound_stabiliser(model, rho: torch.Tensor, rho_bar: torch.Tensor, T_t: torc
     ``M_bar`` with no positive eigenvalue or with a negative one beyond ``_STABILIZER_RTOL`` of the largest."""
     M_bar = _mean_mobility(model, rho_bar, T_t, n, ndim)
     if not bool(torch.isfinite(M_bar).all()):
-        raise ValueError(
+        raise StabiliserRefused(
             f"m_stab='bound': M(rho_bar), the mobility at the mean density {rho_bar.tolist()}, is "
             f"non-finite: {M_bar.tolist()}")
     cells = cell_mobilities(model, rho, T_t, ndim)
     finite = torch.isfinite(cells).flatten(1).all(-1)
     if not bool(finite.all()):
-        raise ValueError(
+        raise StabiliserRefused(
             f"m_stab='bound': the mobility is non-finite at {int((~finite).sum())} of "
             f"{int(finite.numel())} cells (a non-finite state, or a mobility undefined there); "
             f"r cannot bound it")
     lam, lam_floored, V = _floored_eigh(M_bar)
     if not float(lam[-1]) > 0.0:
-        raise ValueError(
+        raise StabiliserRefused(
             f"m_stab='bound': M(rho_bar) has no positive eigenvalue (largest {float(lam[-1])!r}): "
             f"{M_bar.tolist()}; no multiple of it bounds the cells' mobility")
     if float(lam[0]) < -_STABILIZER_RTOL * float(lam[-1]):
-        raise ValueError(
+        raise StabiliserRefused(
             f"m_stab='bound': M(rho_bar) is indefinite, eigenvalue {float(lam[0])!r} < 0 beside "
             f"{float(lam[-1])!r} (relative tolerance {_STABILIZER_RTOL}): {M_bar.tolist()}. A mobility "
             f"is positive semi-definite, and flooring a negative eigenvalue would hide that it is not")
     ratios = _whitened_ratios(lam_floored, V, cells)
     if not bool(torch.isfinite(ratios).all()):
-        raise ValueError(
+        raise StabiliserRefused(
             f"m_stab='bound': r, the cells' largest generalised eigenvalue against M(rho_bar), is "
             f"non-finite (max {float(ratios.max())!r})")
     i = int(torch.argmax(ratios))
@@ -261,7 +265,7 @@ def _bound_stabiliser(model, rho: torch.Tensor, rho_bar: torch.Tensor, T_t: torc
     else:
         M_s = (margin * r_used * M_bar.to(torch.float64)).to(M_bar.dtype)
     if not bool(torch.isfinite(M_s).all()):
-        raise ValueError(
+        raise StabiliserRefused(
             f"m_stab='bound': M_s = {margin!r} * {r_used!r} * M(rho_bar) is non-finite in "
             f"{M_bar.dtype}")
     cond = float(lam[-1] / lam[0]) if float(lam[0]) > 0.0 else float("inf")
@@ -277,6 +281,17 @@ def _cell_index(i: int, grid) -> tuple:
         i, r = divmod(i, g)
         out.append(r)
     return tuple(reversed(out))
+
+
+def _bound_record(info: dict, M_s: torch.Tensor, cells: torch.Tensor, margin: float, grid) -> dict:
+    """What ``stabiliser_log`` says about one ``"bound"`` ``M_s``, from :func:`_bound_stabiliser`'s return."""
+    ratios = info["ratios"]
+    return {"r_raw": info["r_raw"], "r_used": info["r_used"], "margin": margin,
+            "cell": _cell_index(info["index"], grid),
+            "ratio_min": float(ratios.min()), "ratio_mean": float(ratios.mean()),
+            "ratio_max": float(ratios.max()), "cond": info["cond"],
+            "floored": info["floored"],
+            "ratio_after": float(generalised_ratios(M_s, cells).max())}
 
 
 def _full_grid(rho_hat0: torch.Tensor, what: str, ndim: int = 3, declared=None) -> tuple:
@@ -599,13 +614,7 @@ def _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
                 step, info["cond"], " (eigenvalues floored)" if info["floored"] else "",
                 info["r_raw"], bound_margin * info["r_used"])
         if stabiliser_log is not None:
-            ratios = info["ratios"]
-            record = {"r_raw": info["r_raw"], "r_used": info["r_used"], "margin": bound_margin,
-                      "cell": _cell_index(info["index"], ops.grid),
-                      "ratio_min": float(ratios.min()), "ratio_mean": float(ratios.mean()),
-                      "ratio_max": float(ratios.max()), "cond": info["cond"],
-                      "floored": info["floored"],
-                      "ratio_after": float(generalised_ratios(M_s, cells).max())}
+            record = _bound_record(info, M_s, cells, bound_margin, ops.grid)
         if step == 0:
             _LOG.debug("M_s from m_stab='bound', r = %r", info["r_raw"])
     else:

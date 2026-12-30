@@ -55,6 +55,15 @@ def _grad_wrt_rho(fn, rho: torch.Tensor, create_graph: bool) -> torch.Tensor:
                                     create_graph=create_graph)[0]
 
 
+def _grad_keeping_state(fn, rho: torch.Tensor) -> torch.Tensor:
+    """The values of :func:`_grad_wrt_rho`, as a function of ``rho`` and of ``fn``'s parameters: ``rho`` is not
+    detached, so a later backward pass finds ``d^2 fn / d rho^2``. Under ``torch.no_grad()`` no graph is kept."""
+    graph = torch.is_grad_enabled()
+    rho_var = rho if graph and rho.requires_grad else rho.detach().requires_grad_(True)
+    with torch.enable_grad():
+        return torch.autograd.grad(fn(rho_var).sum(), rho_var, create_graph=graph)[0]
+
+
 def _taylor_exponents(n_species: int, degree: int,
                        parity: str) -> list[tuple[int, ...]]:
     """Every multi-index (e_1, ..., e_{n_species}) with 2 <= sum(e) <= degree.
@@ -537,4 +546,25 @@ class FLocal(nn.Module):
             dg_tilde = _grad_wrt_rho(self._scaled(self.g_tilde_net), rho,
                                       create_graph=self.training)
             mu = mu + self._c_T2(kBT).unsqueeze(-1) * dg_tilde
+        return mu
+
+    def mu_pointwise_diff(self, rho: torch.Tensor, kBT: torch.Tensor) -> torch.Tensor:
+        """:meth:`mu_pointwise`'s values, bit for bit, with their full dependence on ``rho``.
+        :meth:`mu_pointwise` differentiates its nets on a detached copy of ``rho``, so autograd through it gives
+        ``d mu / d rho`` of the ideal term alone. Here it gives all of ``Hess f_loc``, in either mode of the
+        module, which a gradient through several steps of a rollout needs."""
+        self._check_heads_built()
+        mu = self._mu_id(rho, kBT)
+        if self.f_exc_form == "joint":
+            t_ratio = self._kBT_ratio(kBT).detach()
+            return mu + _grad_keeping_state(
+                lambda r: self.u_joint_net(self._net_in(r), t_ratio), rho)
+        mu = mu + _grad_keeping_state(self._scaled(self.u_net), rho)
+        mu = mu + kBT.unsqueeze(-1) * _grad_keeping_state(self._scaled(self._g()), rho)
+        if self.enable_TlnT:
+            mu = mu + (self._c_TlnT(kBT).unsqueeze(-1)
+                       * _grad_keeping_state(self._scaled(self.g_hat_net), rho))
+        if self.enable_T2:
+            mu = mu + (self._c_T2(kBT).unsqueeze(-1)
+                       * _grad_keeping_state(self._scaled(self.g_tilde_net), rho))
         return mu

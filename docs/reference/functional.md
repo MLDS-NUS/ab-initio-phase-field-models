@@ -169,6 +169,7 @@ What the model must provide, and which part of the package reads it:
 | `_cache`, an `aipf.spectral.OpsCache` on the declared `grid`, and `ops`, the same object as `_cache.ops`, with the declared `nyquist_mask` | training (the operators per grid), the explicit solvers | by `build` |
 | `kernel.w_hat(k)`: `(*k.shape, n, n)` from `|k|` alone, no grid or box argument | the semi-implicit scheme's frozen operator | when it runs |
 | `f_local.f_pointwise(rho, kBT)` (`rho` `(P, n)`, `kBT` `(P,)`, out `(P,)`) and `f_local.mu_pointwise(rho, kBT)` (out `(P, n)`) | the semi-implicit scheme's frozen Hessian and its guards | when it runs |
+| optionally `f_local.mu_pointwise_diff(rho, kBT)`: the values of `mu_pointwise`, not detached from `rho` | the differentiable rollout ([rollout.md](rollout.md#gradients-through-a-rollout-rollout_imex_diff)) | when it runs; a model without it is refused |
 | optionally `stabilizer_mobility(rho, T)` | the semi-implicit scheme's `M_s` ([rollout.md](rollout.md#the-scheme)) | when it runs |
 | `mobility`, `bulk_free_energy_density`, `chemical_potential`; the field-wide curvature through `kernel.w_hat(k)`, else `curvature_at_wavevector(k)`, else zero sized by `n_species`; for the `W(0)` routes `radial` and `lattice`, `kernel.w_hat_zero_quadrature` and `kernel.evaluator` | the anchor tables, with `--anchors declared` ([training.md](training.md)) | when a batch is built; a missing one is refused by name |
 

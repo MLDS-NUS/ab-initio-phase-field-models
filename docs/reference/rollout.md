@@ -180,6 +180,60 @@ without rolling out: `r_raw`, `r_used`, `cell`, `ratios` (float64 on the grid), 
 `tests/unit/test_rollout_bound_stabiliser.py` checks `r` against `scipy.linalg.eigh(M_cell, M_bar)`, a singular
 `M_bar`, the refresh against the chained calls and a stiff case where `"mean"` blows up and `"bound"` does not.
 
+## Gradients through a rollout: `rollout_imex_diff`
+
+`aipf.rollout.rollout_imex_diff` takes the deterministic step above for `B` fields at once and keeps the graph, for
+training on short rollouts. `rollout_imex`, `rollout_speedup` and `aipf train` do not call it.
+
+    out = rollout_imex_diff(model, rho_hat0, boxes, T, dt, n_steps, kB=kB, m_stab="bound", refresh_every=1)
+    loss = compare(out.states[-1][out.fail_kind == 0], ...)
+    loss.backward()
+
+| argument | meaning |
+|---|---|
+| `rho_hat0` | `(B, n, *half spectrum)`, two or three dimensions; its dtype and the model's set the precision |
+| `boxes` | `(B, ndim)`, or `(B, n_steps, ndim)`: entry `i` is the box at the start of step `i + 1`. The mode indices do not change with the box |
+| `T`, `dt` | one number, or one per row |
+| `m_stab`, `bound_margin`, `refresh_every` | as above; `m_stab` is required |
+| `row_steps` | `(B,)`: a row stops after that many steps. With `save_every > 1` each must be a saved step |
+| `density_scale` | `(B, n_steps)`: see below |
+| `save_every` | the start state and every `save_every`-th step are returned, and the last |
+| `checkpoint` | recompute each step in the backward pass: less memory, more time |
+| `stabiliser_log` | a list that gets the dict above for every `M_s` computed, with the row's index as `row` |
+| `record_stabiliser`, `frozen_stabiliser` | return what the gradient treats as constant, and use such a record |
+
+It returns a `DiffRollout`: `states` `(n_saved, B, n, *half spectrum)` on the start state's device, `steps_ok` `(B,)`,
+`fail_kind` `(B,)` and `stabiliser`. For one row in a constant box the states are those of
+`rollout_imex(state_proj="floor", state_clamp=0., mass_restore="shift", clamp_rho=None)` bit for bit; several rows
+agree with the rows run alone to round-off. (On CUDA the first evaluation of a Hessian in a process can differ in its
+last bit from the next, for either function.)
+
+**What the gradient contains.** It flows through the drift, `W(k)` and `Hess f_loc`, to the parameters and to
+`rho_hat0`. `M_s` is a constant. It enters through `A^-1` alone, so it sets how fast a stiff mode follows, not where
+it settles. A finite difference of the loss that lets `M_s` move measures something else: record it with
+`record_stabiliser=True` and pass the record as `frozen_stabiliser` to the shifted runs.
+
+**The chemical potential.** `f_local.mu_pointwise` differentiates its nets on a detached copy of the density, which is
+all that a loss on one drift needs. Through several steps the state depends on the parameters, and
+`d mu / d rho` is then part of the gradient; with the detached potential it is wrong, and nothing shows it. The
+function therefore reads `f_local.mu_pointwise_diff(rho, kBT)`, which has the same values and keeps the dependence. A
+model whose `f_local` has no such method is refused, and so is a model whose `forward` does not read
+`f_local.mu_pointwise`.
+
+**A box per step.** `k^2` and `W(k)` are rebuilt when the box changes. With `density_scale` `s`, the step from `rho`
+runs on `s rho`, its result is divided by `s`, and the `k = 0` mode is written back exactly. Use it when the state is
+kept per volume of a reference cell while the model reads the density in the actual one, for example with
+`s = V_ref / V`. `Hess f_loc` is rebuilt when `s` changes. `M_s` follows `refresh_every` alone, so use
+`refresh_every=1` when the box or the scale changes much.
+
+**A row that fails** ends there and the others go on. `fail_kind` is 0 for a row that took all its steps, 1 where
+`M_s` was refused (where `rollout_imex` raises) or is not finite, 2 where a step gave a state that is not finite.
+`steps_ok` counts the steps before that. Its states up to there are kept, the later ones are zero and carry no
+gradient, and no infinite number of its last step enters the graph.
+
+There is no noise, `clamp_rho`, `v_ext` or `kbt_field`, and a model with a `stabilizer_mobility` hook is refused.
+`tests/unit/test_rollout_imex_diff.py` checks all of this, the gradient against central differences included.
+
 ## Precision
 
 Both precisions run the same scheme; which one is chosen by the dtype of the state and the model

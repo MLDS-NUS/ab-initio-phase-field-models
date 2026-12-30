@@ -974,3 +974,70 @@ def test_input_scale_with_a_gauge_fixed_energy_is_refused():
     with pytest.raises(NotImplementedError, match="gauge_fix"):
         FLocal(2, [0.3, 0.3], kBT_ref=1.0, h_u=4, h_g=4, ideal_form="gas",
                gauge_fix=True, input_scale=True)
+
+
+# ── mu_pointwise_diff: the same values, with their dependence on the state ──
+
+_DIFF_FORMS = {
+    "split": dict(ideal_form="gas", h_u=4, u_form="mlp", g_exc_form="icnn"),
+    "split_with_T": dict(ideal_form="gas", h_u=4, u_form="icnn", g_exc_form="mlp", enable_TlnT=True, enable_T2=True,
+                         h_g_hat=4, h_g_tilde=4, tbasis_ortho_window=(0.5, 2.0), tbasis_ortho_points=5,
+                         input_scale=True),
+    "joint": dict(ideal_form="gas", h_u=None, f_exc_form="joint", h_joint=6, input_scale=True),
+    "taylor_mirror": dict(ideal_form="lattice", h_u=4, u_form="taylor", u_variable="difference", g_exc_form="icnn",
+                          g_symmetry="mirror"),
+}
+
+
+def _diff_form(name, dtype):
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(11)
+        model = FLocal(2, (0.4, 0.3), kBT_ref=1.0, h_g=4, **_DIFF_FORMS[name]).to(dtype)
+        with torch.no_grad():
+            for p in model.parameters():                        # the zero-started heads and coefficients too
+                p.add_(0.1 * torch.randn_like(p))
+        rho = 0.2 + 0.5 * torch.rand(20, 2, dtype=dtype)
+    rho[0, 0] = 1e-9                                            # below rho_eps: the clamp of the ideal term
+    return model, rho, torch.linspace(0.7, 1.5, 20, dtype=dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("name", _DIFF_FORMS)
+def test_mu_pointwise_diff_has_the_values_of_mu_pointwise_bit_for_bit(name, dtype):
+    model, rho, kBT = _diff_form(name, dtype)
+    for training in (True, False):
+        model.train(training)
+        want = model.mu_pointwise(rho, kBT)
+        got = model.mu_pointwise_diff(rho.clone().requires_grad_(True), kBT)
+        assert torch.equal(got, want) and got.requires_grad
+        assert torch.equal(model.mu_pointwise_diff(rho, kBT), want)
+        with torch.no_grad():
+            quiet = model.mu_pointwise_diff(rho, kBT)
+        assert torch.equal(quiet, want) and not quiet.requires_grad
+
+
+@pytest.mark.parametrize("name", _DIFF_FORMS)
+def test_mu_pointwise_diff_differentiates_to_the_hessian_of_f(name):
+    model, rho, kBT = _diff_form(name, torch.float64)
+    rho = rho[1:]
+    model.eval()
+    one = torch.ones(1, dtype=torch.float64)
+    for r, k in zip(rho, kBT[1:]):
+        want = torch.autograd.functional.hessian(lambda x: model.f_pointwise(x[None], k * one).sum(), r)
+        got = torch.autograd.functional.jacobian(lambda x: model.mu_pointwise_diff(x[None], k * one)[0], r)
+        assert torch.allclose(got, want, rtol=1e-10, atol=1e-12)
+    detached = torch.autograd.functional.jacobian(lambda x: model.mu_pointwise(x[None], k * one)[0], r)
+    assert not torch.allclose(detached, want, rtol=1e-3)
+
+
+def test_mu_pointwise_diff_reaches_the_parameters_like_mu_pointwise_in_training():
+    for name in _DIFF_FORMS:
+        model, rho, kBT = _diff_form(name, torch.float64)
+        grads = []
+        for fn in (model.train().mu_pointwise, model.eval().mu_pointwise_diff):
+            model.train(fn.__name__ == "mu_pointwise")
+            model.zero_grad()
+            fn(rho, kBT).square().sum().backward()
+            grads.append([p.grad for p in model.parameters() if p.grad is not None])
+        assert len(grads[0]) == len(grads[1]) > 0
+        assert all(torch.equal(a, b) for a, b in zip(*grads))

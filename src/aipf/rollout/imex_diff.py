@@ -1,0 +1,468 @@
+"""The deterministic semi-implicit scheme of :mod:`aipf.rollout.imex` with gradients, for a batch of fields.
+:func:`rollout_imex_diff` takes the same step, ``rho^{n+1} = A^-1 (rho^n + dt F(rho^n) + dt k^2 M_s H rho^n)``, for
+rows with their own temperature, step, number of steps and box, where the box may change at every step. Gradients
+reach the model's parameters and the start state through ``F``, ``W_hat(k)`` and ``Hess f_loc``; ``M_s`` is a
+constant of the graph. For one row in a constant box the states are those of ``rollout_imex`` bit for bit.
+
+The local chemical potential must keep its dependence on the state, which ``f_local.mu_pointwise`` does not; the
+model's ``f_local.mu_pointwise_diff`` replaces it for the length of the call."""
+from __future__ import annotations
+
+import math
+import numbers
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+from typing import Iterator, List, Optional, Tuple
+
+import torch
+from torch.utils.checkpoint import checkpoint as _checkpoint
+
+from aipf.solve import hermitianize
+from aipf.solve.precision import working_dtypes
+from aipf.spectral import CHANNEL_LAST, CHANNEL_SECOND, DC, MATRIX_LAST, exact_mode_indices, k_squared, model_ndim
+
+from .imex import (_STABILIZER_RTOL, BOUND, BOUND_RIDGE, StabiliserRefused, _bound_record, _bound_stabiliser,
+                   _check_bound_margin, _check_refresh_every, _identity, _inverse,
+                   _require_pair_kernel, _scheme_ops, _stabilizer_hook)
+from .noise import in_matrix_batches, largest_eigenvalues, max_norm_mobility
+
+#: ``DiffRollout.fail_kind``: the row took every step it was asked for,
+COMPLETED = 0
+#: its ``M_s`` was refused (where :func:`~aipf.rollout.imex.rollout_imex` raises) or is not finite,
+REFUSED_STABILISER = 1
+#: or a step gave a state that is not finite.
+NON_FINITE_STATE = 2
+
+
+@dataclass(frozen=True)
+class StabiliserRecord:
+    """What the gradient treats as constant, for every step. ``M_s``: ``(n_steps, B, n, n)``, zero after a row's
+    end and NaN where it was refused."""
+
+    M_s: torch.Tensor
+
+
+@dataclass(frozen=True)
+class DiffRollout:
+    """``states``: ``(n_saved, B, n, *half spectrum)`` on the start state's device, the start state first; zero, and
+    without a gradient, after a row's end. ``steps_ok``: ``(B,)``, the steps each row completed. ``fail_kind``:
+    ``(B,)``, :data:`COMPLETED`, :data:`REFUSED_STABILISER` or :data:`NON_FINITE_STATE`. ``stabiliser``: the
+    :class:`StabiliserRecord`, or ``None``."""
+
+    states: torch.Tensor
+    steps_ok: torch.Tensor
+    fail_kind: torch.Tensor
+    stabiliser: Optional[StabiliserRecord]
+
+
+# ---------------------------------------------------------------------------
+# the arguments
+# ---------------------------------------------------------------------------
+
+def _per_row(value, B: int, name: str) -> List[float]:
+    """``value``, one number or one per row, as ``B`` floats, each finite and positive."""
+    t = torch.as_tensor(value, dtype=torch.float64).detach().cpu()
+    if t.ndim > 1 or (t.ndim == 1 and int(t.shape[0]) != B):
+        raise ValueError(f"{name} must be one number or one per row ({B}), got shape {tuple(t.shape)}")
+    out = t.expand(B).tolist()
+    if not all(math.isfinite(v) and v > 0.0 for v in out):
+        raise ValueError(f"{name} must be finite and positive, got {out}")
+    return out
+
+
+def _count(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral) or int(value) < 1:
+        raise ValueError(f"{name} must be an int >= 1, got {value!r}")
+    return int(value)
+
+
+def _box_path(boxes, B: int, n_steps: int, ndim: int, real: torch.dtype, device) -> Tuple[torch.Tensor, List[bool]]:
+    """``(boxes (B, 1 or n_steps, ndim), changed)``: ``changed[i]``, whether any row's box differs from the step
+    before."""
+    t = torch.as_tensor(boxes).detach()
+    if tuple(t.shape) not in ((B, ndim), (B, n_steps, ndim)):
+        raise ValueError(f"boxes must be (B, ndim) = {(B, ndim)}, or (B, n_steps, ndim) = {(B, n_steps, ndim)} with "
+                         f"one box per step, got {tuple(t.shape)}")
+    t = t.to(real)
+    if not bool((torch.isfinite(t) & (t > 0)).all()):
+        raise ValueError("boxes must be finite and positive")
+    if t.ndim == 2:
+        return t.unsqueeze(1).to(device), [False] * n_steps
+    moved = (t[:, 1:] != t[:, :-1]).flatten(2).any(-1).any(0).tolist()
+    return t.to(device), [False] + moved
+
+
+def _row_steps(row_steps, B: int, n_steps: int, save_every: int) -> List[int]:
+    if row_steps is None:
+        return [n_steps] * B
+    t = torch.as_tensor(row_steps).detach().cpu()
+    if tuple(t.shape) != (B,) or t.is_floating_point() or t.is_complex() or t.dtype == torch.bool:
+        raise ValueError(f"row_steps must be one int per row ({B}), got {t.dtype} {tuple(t.shape)}")
+    out = [int(v) for v in t.tolist()]
+    if min(out) < 1 or max(out) > n_steps:
+        raise ValueError(f"row_steps must lie in [1, n_steps = {n_steps}], got {out}")
+    lost = [m for m in out if m % save_every and m != n_steps]
+    if lost:
+        raise ValueError(f"row_steps {lost} are not saved with save_every={save_every}, so these rows' last states "
+                         f"would be lost; use save_every=1 or multiples of it")
+    return out
+
+
+def _scale_path(density_scale, B: int, n_entries: int, real: torch.dtype,
+                device) -> Tuple[Optional[torch.Tensor], List[bool]]:
+    """``(density_scale (B, n_entries) or None, changed)``, as :func:`_box_path`."""
+    if density_scale is None:
+        return None, [False] * n_entries
+    t = torch.as_tensor(density_scale).detach()
+    if tuple(t.shape) != (B, n_entries):
+        raise ValueError(f"density_scale must be {(B, n_entries)}, one number per row and step, got {tuple(t.shape)}")
+    t = t.to(real)
+    if not bool((torch.isfinite(t) & (t > 0)).all()):
+        raise ValueError("density_scale must be finite and positive")
+    return t.to(device), [False] + (t[:, 1:] != t[:, :-1]).any(0).tolist()
+
+
+def _check_frozen(frozen, shape, real: torch.dtype, device) -> Optional[torch.Tensor]:
+    if frozen is None:
+        return None
+    if not isinstance(frozen, StabiliserRecord):
+        raise TypeError(f"frozen_stabiliser must be the StabiliserRecord of an earlier call, got "
+                        f"{type(frozen).__name__}")
+    if tuple(frozen.M_s.shape) != shape:
+        raise ValueError(f"frozen_stabiliser holds M_s {tuple(frozen.M_s.shape)}, this call needs "
+                         f"(n_steps, B, n, n) = {shape}")
+    return frozen.M_s.detach().to(device=device, dtype=real)
+
+
+def _check_model(model, m_stab) -> None:
+    """Refuse a model whose gradient would be wrong, or whose ``M_s`` has two sources."""
+    _require_pair_kernel(model)
+    if getattr(model, "stabilizer_mobility", None) is not None:
+        raise ValueError(
+            f"{type(model).__name__} has a stabilizer_mobility, which would set M_s beside m_stab={m_stab!r}; "
+            f"rollout_imex_diff takes M_s from m_stab only, so pass a model without the method")
+    _stabilizer_hook(model, m_stab)
+    f_local = model.f_local
+    if not callable(getattr(f_local, "mu_pointwise_diff", None)):
+        raise TypeError(
+            f"{type(f_local).__name__} has no mu_pointwise_diff(rho, kBT): the values of mu_pointwise with their full "
+            f"dependence on rho. With a mu that is detached from the state the gradient of a rollout is wrong "
+            f"without any error")
+    replaced = getattr(f_local, "__dict__", {})
+    if "mu_pointwise" in replaced and "mu_pointwise_diff" not in replaced:
+        raise ValueError(
+            f"{type(f_local).__name__}.mu_pointwise is replaced on the instance and mu_pointwise_diff is not, so the "
+            f"two may be different functions; replace both, or neither")
+
+
+# ---------------------------------------------------------------------------
+# M_s of several rows
+# ---------------------------------------------------------------------------
+
+def _bound_rows(M_bar: torch.Tensor, cells: torch.Tensor, margin: float) -> Tuple[torch.Tensor, torch.Tensor, dict]:
+    """:func:`~aipf.rollout.imex._bound_stabiliser` for several rows at once: ``M_bar`` ``(b, n, n)``, ``cells``
+    ``(b, N, n, n)``. Returns ``M_s`` ``(b, n, n)``, ``ok`` ``(b,)`` (``False`` where that function raises; ``M_s`` is
+    NaN there) and its ``info`` with one entry per row."""
+    n = int(M_bar.shape[-1])
+    f64 = torch.float64
+    eye = torch.eye(n, dtype=f64, device=M_bar.device)
+    ok = torch.isfinite(M_bar).flatten(1).all(-1) & torch.isfinite(cells).flatten(1).all(-1)
+    Mb = torch.where(ok[:, None, None], M_bar.to(f64), eye)
+    lam, V = torch.linalg.eigh(0.5 * (Mb + Mb.transpose(-1, -2)))
+    ok = ok & (lam[:, -1] > 0.0) & (lam[:, 0] >= -_STABILIZER_RTOL * lam[:, -1])
+    lam = torch.where(ok[:, None], lam, torch.ones_like(lam))
+    V = torch.where(ok[:, None, None], V, eye)
+    floor = torch.maximum(lam, BOUND_RIDGE * lam[:, -1:])
+    W = ((V * floor.rsqrt()[:, None]) @ V.transpose(-1, -2))[:, None]
+    C = W @ torch.where(ok[:, None, None, None], cells.to(f64), eye) @ W
+    fine = torch.isfinite(C).flatten(1).all(-1)
+    ok = ok & fine
+    C = torch.where(ok[:, None, None, None], C, eye)
+    ratios = largest_eigenvalues(0.5 * (C + C.transpose(-1, -2)))
+    r_raw, index = ratios.max(-1)
+    r_used = r_raw.clamp(min=1.0)
+    floored = (floor != lam).any(-1)
+    M_f = (V * floor[:, None]) @ V.transpose(-1, -2)
+    base = torch.where(floored[:, None, None], 0.5 * (M_f + M_f.transpose(-1, -2)), Mb)
+    M_s = ((margin * r_used)[:, None, None] * base).to(M_bar.dtype)
+    ok = ok & torch.isfinite(M_s).flatten(1).all(-1)
+    M_s = torch.where(ok[:, None, None], M_s, torch.full_like(M_s, float("nan")))
+    cond = torch.where(lam[:, 0] > 0.0, lam[:, -1] / lam[:, 0], torch.full_like(r_raw, float("inf")))
+    return M_s, ok, {"r_raw": r_raw, "r_used": r_used, "index": index, "ratios": ratios, "cond": cond,
+                     "floored": floored}
+
+
+# ---------------------------------------------------------------------------
+# the scheme
+# ---------------------------------------------------------------------------
+
+def _hessian_rows(model, rho_bar: torch.Tensor, kBT: torch.Tensor) -> torch.Tensor:
+    """:func:`~aipf.rollout.imex.local_hessian` at ``rho_bar`` ``(b, n)``, ``kBT`` ``(b,)``: ``(b, n, n)``, a function
+    of ``rho_bar`` and the parameters while gradients are on."""
+    graph = torch.is_grad_enabled()
+    rho = rho_bar if graph and rho_bar.requires_grad else rho_bar.detach().clone().requires_grad_(True)
+    with torch.enable_grad():
+        f = model.f_local.f_pointwise(rho, kBT).sum()
+        g = torch.autograd.grad(f, rho, create_graph=True)[0]
+        H = torch.stack([torch.autograd.grad(g[:, a].sum(), rho, retain_graph=True, create_graph=graph)[0]
+                         for a in range(rho.shape[-1])], dim=1)
+    return H if graph else H.detach()
+
+
+def _inverse_rows(A: torch.Tensor) -> torch.Tensor:
+    """:func:`~aipf.rollout.imex._inverse`, with NaN for a singular matrix where that one raises: a singular operator
+    ends its row, not the batch."""
+    if A.shape[-1] == 2:
+        return _inverse(A)
+
+    def inverse(a):
+        inv, info = torch.linalg.inv_ex(a)
+        return torch.where((info != 0)[..., None, None], torch.full_like(inv, float("nan")), inv)
+
+    return in_matrix_batches(inverse, A)
+
+
+class _Scheme:
+    """What every step reads: the model, its operator set and the run's dtypes. The leading axis of every argument is
+    the ``b`` rows that are still running."""
+
+    def __init__(self, model, rho_hat0: torch.Tensor, ndim: int, real: torch.dtype, cplx: torch.dtype):
+        self.model, self.ndim, self.real, self.cplx = model, ndim, real, cplx
+        self.n = int(rho_hat0.shape[1])
+        self.ops = _scheme_ops(model, rho_hat0, self.n, ndim, real, rho_hat0.device)
+        self.N = math.prod(self.ops.grid)
+        self.eye = _identity(self.n, rho_hat0.device, real)
+        self.cell = (1,) * ndim
+        self.read_mu = False
+
+    @contextmanager
+    def reading(self) -> Iterator[None]:
+        """The model as the scheme reads it: in eval mode, exact mode indices in float64, and ``mu_pointwise`` with
+        its dependence on the state. Entered around the run and again inside a recomputed step, which runs after the
+        call has returned."""
+        model, f_local = self.model, self.model.f_local
+        training = [m for m in model.modules() if m.training]
+        had, before = "mu_pointwise" in f_local.__dict__, f_local.__dict__.get("mu_pointwise")
+        mu_diff = f_local.mu_pointwise_diff
+
+        def mu(rho, kBT):
+            self.read_mu = True
+            return mu_diff(rho, kBT)
+
+        exact = exact_mode_indices(model) if self.real == torch.float64 else nullcontext()
+        with exact:
+            for m in training:
+                m.training = False
+            f_local.mu_pointwise = mu
+            try:
+                yield
+            finally:
+                if had:
+                    f_local.mu_pointwise = before
+                else:
+                    del f_local.mu_pointwise
+                for m in training:
+                    m.training = True
+
+    def per_row(self, v: torch.Tensor, extra: int) -> torch.Tensor:
+        return v.view(-1, *(1,) * (self.ndim + extra))
+
+    def mean(self, u: torch.Tensor) -> torch.Tensor:
+        return u[DC[self.ndim]].real
+
+    def wavevectors(self, boxes: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(k2, W_hat(k))`` of ``boxes`` ``(b, ndim)``: ``(b, *half, 1, 1)`` and ``(b, *half, n, n)``."""
+        kmag = torch.sqrt(k_squared(self.ops.k_axes(boxes)))[:, 0]
+        return (kmag * kmag).unsqueeze(-1).unsqueeze(-1), self.model.kernel.w_hat(kmag)
+
+    def operators(self, M_s, W_k, Hb, k2, dt) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(A^-1, dt k^2 M_s H)``, ``H = W_hat(k) + Hb``."""
+        H_k = W_k + Hb.view(-1, *self.cell, self.n, self.n)
+        dtL = self.per_row(dt, 2) * k2 * torch.einsum("bij,b...jk->b...ik", M_s, H_k)
+        return _inverse_rows(self.eye + dtL).to(self.cplx), dtL.to(self.cplx)
+
+    def advance(self, u, boxes, T, dt, A_inv, MH) -> torch.Tensor:
+        F_hat = self.model(u, boxes, T)
+        uh = u.permute(*CHANNEL_LAST[self.ndim]).unsqueeze(-1)
+        Fh = F_hat.permute(*CHANNEL_LAST[self.ndim]).unsqueeze(-1)
+        rhs = uh + self.per_row(dt, 2) * Fh + MH @ uh
+        return hermitianize((A_inv @ rhs).squeeze(-1).permute(*CHANNEL_SECOND[self.ndim]), self.ops)
+
+    def whole_step(self, u, boxes, T, dt, M_s, Hb) -> torch.Tensor:
+        """One step from its inputs alone, for ``checkpoint``."""
+        with self.reading():
+            k2, W_k = self.wavevectors(boxes)
+            return self.advance(u, boxes, T, dt, *self.operators(M_s, W_k, Hb, k2, dt))
+
+    @torch.no_grad()
+    def freeze(self, u, T, m_stab, margin, log: bool) -> Tuple[torch.Tensor, torch.Tensor, List[dict]]:
+        """``(M_s (b, n, n), ok (b,), records)`` from the states ``u``; one log record per row when ``log``."""
+        model, ndim, n, b = self.model, self.ndim, self.n, int(u.shape[0])
+        source = m_stab if isinstance(m_stab, str) else str(m_stab)
+        records: List[dict] = [{"source": source} for _ in range(b)] if log else []
+        rho_bar = self.mean(u)
+        if m_stab == "mean":
+            M_s = self.mean_mobility(rho_bar, T)
+        elif m_stab == BOUND and b > 1:
+            M_bar = self.mean_mobility(rho_bar, T)
+            cells = model.mobility(self.ops.irfft(u * self.N), T)
+            cells = cells.permute(*MATRIX_LAST[ndim]).reshape(b, -1, n, n)
+            M_s, ok, info = _bound_rows(M_bar, cells, margin)
+            for i in range(b if log else 0):
+                if bool(ok[i]):
+                    row = {key: value[i] if key == "ratios" else value[i].item() for key, value in info.items()}
+                    records[i].update(_bound_record(row, M_s[i], cells[i], margin, self.ops.grid))
+        else:
+            rows = []
+            for i in range(b):
+                rho, T_i = self.ops.irfft(u[i:i + 1] * self.N), T[i:i + 1]
+                try:
+                    if m_stab == BOUND:
+                        M, cells, info = _bound_stabiliser(model, rho, rho_bar[i], T_i, n, ndim, margin)
+                        if log:
+                            records[i].update(_bound_record(info, M, cells, margin, self.ops.grid))
+                    else:
+                        M = max_norm_mobility(model, rho, T_i, ndim)
+                except (StabiliserRefused, torch.linalg.LinAlgError):
+                    M = torch.full((n, n), float("nan"), dtype=self.real, device=u.device)
+                rows.append(M)
+            M_s = torch.stack(rows)
+        return M_s, torch.isfinite(M_s).flatten(1).all(-1), records
+
+    def mean_mobility(self, rho_bar, T) -> torch.Tensor:
+        """``model.mobility`` at each row's mean density, a one-cell field."""
+        M = self.model.mobility(rho_bar.view(-1, self.n, *self.cell), T)
+        return M[(Ellipsis,) + (0,) * self.ndim]
+
+
+def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt, n_steps: int, *, kB: float,
+                      m_stab, bound_margin: Optional[float] = None, refresh_every: Optional[int] = None,
+                      row_steps=None, density_scale: Optional[torch.Tensor] = None, save_every: int = 1,
+                      checkpoint: bool = False, stabiliser_log: Optional[list] = None,
+                      record_stabiliser: bool = False,
+                      frozen_stabiliser: Optional[StabiliserRecord] = None) -> DiffRollout:
+    """``n_steps`` deterministic steps of the ``B`` fields ``rho_hat0`` ``(B, n, *half spectrum)``, in two or three
+    dimensions, with gradients while they are on. ``T`` and ``dt`` are one number or one per row. ``boxes`` is
+    ``(B, ndim)``, or ``(B, n_steps, ndim)``, whose entry ``i`` is the box of step ``i + 1``, the one at its start;
+    the mode indices do not change with the box. ``m_stab`` (``"mean"``, ``"max"`` or ``"bound"``), ``bound_margin``
+    and ``refresh_every`` are those of :func:`~aipf.rollout.imex.rollout_imex`. ``Hess f_loc`` and ``W_hat`` follow
+    the density scale and the box at every step; ``M_s`` follows ``refresh_every`` alone.
+
+    ``density_scale`` ``(B, n_steps)``: the step from ``rho`` runs on the density ``s rho`` and its result is divided
+    by ``s``, with ``k = 0`` written back, for a state kept per reference volume while the model reads the density in
+    the actual one. ``row_steps`` ``(B,)``: a row stops after that many steps. ``checkpoint``: recompute each step in
+    the backward pass, which saves memory. ``stabiliser_log``, a list, receives the dict of ``rollout_imex`` with the
+    row's index as ``row`` for every ``M_s`` computed. ``record_stabiliser`` returns ``M_s`` of every step, and
+    ``frozen_stabiliser``, such a record, is used in its place: a finite difference then measures the derivative
+    that the gradient takes, in which ``M_s`` is constant.
+
+    A row whose ``M_s`` is refused or whose state is not finite ends there; its states so far are kept and the other
+    rows go on (:class:`DiffRollout`). There is no noise, no density guard and no external field. A model with a
+    ``stabilizer_mobility``, or whose ``f_local`` has no ``mu_pointwise_diff``, is refused, and so is one whose
+    forward pass does not read ``f_local.mu_pointwise``."""
+    _check_model(model, m_stab)
+    margin = _check_bound_margin(m_stab, bound_margin, None)
+    refresh_every = _check_refresh_every(refresh_every)
+    if stabiliser_log is not None and not isinstance(stabiliser_log, list):
+        raise TypeError(f"stabiliser_log must be None or a list, got {type(stabiliser_log).__name__}")
+    n_steps, save_every = _count(n_steps, "n_steps"), _count(save_every, "save_every")
+    ndim = model_ndim(model)
+    if rho_hat0.dim() != ndim + 2:
+        raise ValueError(f"rho_hat0 must be (B, n, *half spectrum) with {ndim} spatial axes, got "
+                         f"{tuple(rho_hat0.shape)}")
+    real, cplx = working_dtypes(model, rho_hat0, "rollout_imex_diff")
+    device, B, n = rho_hat0.device, int(rho_hat0.shape[0]), int(rho_hat0.shape[1])
+    last = _row_steps(row_steps, B, n_steps, save_every)
+    box_path, box_moved = _box_path(boxes, B, n_steps, ndim, real, device)
+    scale, scale_moved = _scale_path(density_scale, B, n_steps, real, device)
+    T_row, dt_row = _per_row(T, B, "T"), _per_row(dt, B, "dt")
+    T_all = torch.tensor(T_row, dtype=real, device=device)
+    dt_all = torch.tensor(dt_row, dtype=real, device=device)
+    kBT_all = torch.tensor([kB * t for t in T_row], dtype=real, device=device)
+    frozen = _check_frozen(frozen_stabiliser, (n_steps, B, n, n), real, device)
+    record = torch.zeros((n_steps, B, n, n), dtype=real, device=device) if record_stabiliser else None
+
+    scheme = _Scheme(model, rho_hat0, ndim, real, cplx)
+    steps_ok, fail_kind = list(last), [COMPLETED] * B
+    rows, state = list(range(B)), rho_hat0          # the running rows, ascending, and their states
+    saved = [rho_hat0]
+    M_s = None
+
+    def index(positions) -> torch.Tensor:
+        return torch.tensor(positions, dtype=torch.long, device=device)
+
+    with scheme.reading():
+        for step in range(1, n_steps + 1):
+            i = step - 1
+            keep = [j for j, b in enumerate(rows) if last[b] >= step]
+            stale = len(keep) < len(rows)                    # operators built for other rows
+            if stale:
+                rows, state = [rows[j] for j in keep], state.index_select(0, index(keep))
+                M_s = M_s.index_select(0, index(keep))
+            if frozen is not None or step == 1 or (refresh_every is not None and i % refresh_every == 0):
+                M_s = None
+            while rows:
+                at = index(rows)
+                T_t, dt_t = T_all[at], dt_all[at]
+                box = box_path[at, i if box_path.shape[1] > 1 else 0]
+                s = None if scale is None else scheme.per_row(scale[at, i], 1)
+                u = state if s is None else s * state
+                new_M = M_s is None
+                bad: List[int] = []
+                if new_M:
+                    if frozen is not None:
+                        M_s = frozen[i, at]
+                        ok, entries = torch.isfinite(M_s).flatten(1).all(-1), []
+                    else:
+                        M_s, ok, entries = scheme.freeze(u, T_t, m_stab, margin, stabiliser_log is not None)
+                    if record is not None:
+                        record[i, at] = M_s
+                    good = ok.tolist()
+                    if stabiliser_log is not None:
+                        stabiliser_log.extend({"step": i, "row": b, **e} for b, e, g in zip(rows, entries, good) if g)
+                    bad = [j for j, g in enumerate(good) if not g]
+                    kind = REFUSED_STABILISER
+                elif record is not None:
+                    record[i, at] = M_s
+                if not bad:
+                    if step == 1 or stale or scale_moved[i]:
+                        Hb = _hessian_rows(model, scheme.mean(u), kBT_all[at])
+                    if checkpoint and torch.is_grad_enabled():
+                        out = _checkpoint(scheme.whole_step, u, box, T_t, dt_t, M_s, Hb, use_reentrant=False,
+                                          preserve_rng_state=False)
+                    else:
+                        if step == 1 or stale or box_moved[i]:
+                            k2, W_k = scheme.wavevectors(box)
+                        if step == 1 or stale or box_moved[i] or scale_moved[i] or new_M:
+                            A_inv, MH = scheme.operators(M_s, W_k, Hb, k2, dt_t)
+                        out = scheme.advance(u, box, T_t, dt_t, A_inv, MH)
+                    if not scheme.read_mu:
+                        raise TypeError(
+                            f"the forward pass of {type(model).__name__} does not read f_local.mu_pointwise, so "
+                            f"mu_pointwise_diff cannot restore the dependence of mu on the state, and the gradient "
+                            f"may be wrong")
+                    bad = [j for j, g in enumerate(torch.isfinite(out).flatten(1).all(-1).tolist()) if not g]
+                    kind = NON_FINITE_STATE
+                if not bad:
+                    break
+                # The step is taken again without the failed rows: inside a shared graph, even a zero gradient
+                # through their infinite numbers would be NaN.
+                for j in bad:
+                    steps_ok[rows[j]], fail_kind[rows[j]] = i, kind
+                keep = [j for j in range(len(rows)) if j not in bad]
+                rows, state = [rows[j] for j in keep], state.index_select(0, index(keep))
+                M_s, stale = M_s.index_select(0, index(keep)), True
+            if rows:
+                if s is not None:
+                    out = torch.complex(out.real / s, out.imag / s)     # complex / real is not exact at s = 1
+                    out[DC[ndim]] = state[DC[ndim]]
+                state = out
+            if step % save_every == 0 or step == n_steps:
+                if len(rows) == B:
+                    saved.append(state)
+                else:
+                    zero = torch.zeros((B, *rho_hat0.shape[1:]), dtype=rho_hat0.dtype, device=device)
+                    saved.append(zero.index_copy(0, index(rows), state) if rows else zero)
+    return DiffRollout(states=torch.stack(saved), steps_ok=torch.tensor(steps_ok, device=device),
+                       fail_kind=torch.tensor(fail_kind, device=device),
+                       stabiliser=None if record is None else StabiliserRecord(record))
