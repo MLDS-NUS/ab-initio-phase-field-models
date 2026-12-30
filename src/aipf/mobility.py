@@ -254,7 +254,8 @@ class Mobility(nn.Module):
 
 def _sqrt(x: torch.Tensor) -> torch.Tensor:
     """``sqrt(x)``, with the derivative 0 at ``x = 0``, where autograd has infinity and a product with 0 gives NaN.
-    A species of exactly zero density has no flux and stays zero, so nothing depends on that derivative."""
+    It is the derivative from the clamped side, ``x < 0``. From the other side the mobility's diagonal has a finite
+    slope and its coupling to other species an infinite one."""
     if not x.requires_grad:
         return torch.sqrt(x)
     zero = x == 0.0

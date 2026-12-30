@@ -803,9 +803,11 @@ def _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
         if info["floored"] or info["r_used"] > _BOUND_WARN_R:
             _LOG.warning(
                 "m_stab='bound' after step %d: M(rho_bar) has condition number %r%s and r = %r; M_s is "
-                "%r times it, so the frozen operator damps strongly along its weak directions",
+                "%r times it%s, so the frozen operator damps strongly along its weak directions",
                 step, info["cond"], " (eigenvalues floored)" if info["floored"] else "",
-                info["r_raw"], bound_margin * info["r_used"])
+                info["r_raw"], bound_margin * info["r_used"],
+                f" for an absent species and {bound_margin * info['r_present']!r} times for a present one"
+                f"{', before bound_block_factor' if info['block_factor'] else ''}" if "r_present" in info else "")
         if stabiliser_log is not None:
             record = _bound_record(info, M_s, cells, bound_margin, ops.grid)
         if step == 0:

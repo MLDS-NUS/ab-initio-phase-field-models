@@ -184,8 +184,35 @@ def test_a_kernel_with_a_negative_eigenvalue_needs_psd_total():
     model.kernel.w_hat = lambda k, **kw: real(k, **kw) * torch.where(k > 1.02 * k_max, -1.0, 1.0)[..., None, None]
     path = _box(2)[None, None] * torch.tensor([1.0, 0.95, 1.0], dtype=torch.float64)[None, :, None]
     rollout_imex_diff(model, h, _box(2)[None], 1.0, 0.1, 3, kB=KB, stabiliser_hessian="psd_local", **kw)
+    for checkpoint in (False, True):
+        with pytest.raises(ValueError, match="'psd_total'"):
+            rollout_imex_diff(model, h.clone().requires_grad_(True), path, 1.0, 0.1, 3, kB=KB,
+                              stabiliser_hessian="psd_local", checkpoint=checkpoint, **kw)
+    # negative only below them, which a growing box reaches; not after the row's end
+    k_min = float(model.ops.k2(_box(2)[None]).flatten().sort().values[1].sqrt())
+    model.kernel.w_hat = lambda k, **kw: real(k, **kw) * torch.where(k < 0.98 * k_min, -1.0, 1.0)[..., None, None]
+    path = _box(2)[None, None] * torch.tensor([1.0, 1.0, 1.1], dtype=torch.float64)[None, :, None]
     with pytest.raises(ValueError, match="'psd_total'"):
         rollout_imex_diff(model, h, path, 1.0, 0.1, 3, kB=KB, stabiliser_hessian="psd_local", **kw)
+    rollout_imex_diff(model, h, path, 1.0, 0.1, 3, kB=KB, stabiliser_hessian="psd_local", row_steps=[2], **kw)
+
+
+@pytest.mark.parametrize("option", PSD)
+def test_the_correction_follows_the_density_scale(option, monkeypatch):
+    """``Hess f_loc`` is read at ``s rho_bar``: a run is one-step calls, each with its own scale."""
+    monkeypatch.setattr("aipf.rollout.imex_diff._check_kernel_psd", lambda W: None)
+    model, h, _ = _unstable(_problem(2, 3))
+    s = torch.tensor([[1.0, 1.0, 1.3, 0.8], [1.0, 1.2, 1.2, 1.2]], dtype=torch.float64)
+    kw = dict(kB=KB, m_stab="bound", refresh_every=1, stabiliser_hessian=option)
+    with torch.no_grad():
+        got = rollout_imex_diff(model, h, _box(2).expand(2, 2), 1.0, 0.03, 4, density_scale=s, record_stabiliser=True,
+                                **kw)
+        for i in range(4):
+            one = rollout_imex_diff(model, got.states[i], _box(2).expand(2, 2), 1.0, 0.03, 1, record_stabiliser=True,
+                                    density_scale=s[:, i:i + 1], **kw)
+            _close(got.states[i + 1], one.states[1], 1e-12)
+            _close(got.stabiliser.correction[i], one.stabiliser.correction[0], 1e-12)
+    assert float((got.stabiliser.correction[2] - got.stabiliser.correction[1]).abs().max()) > 1e-3
 
 
 @pytest.mark.parametrize("value", ["psd", True, "none"])
@@ -228,6 +255,17 @@ def test_the_gradient_with_a_clipped_hessian(option, monkeypatch):
         assert torch.equal(run.states, out.states)
         grads.append(start.grad)
     _close(grads[1], grads[0], 1e-13)
+
+
+def test_the_growth_limit_is_each_rows_own():
+    """Densities of 1e-9, 1 and 1e9, and a scale of 1e9, in one float32 batch: none of these rows has diverged."""
+    model = _linear(1.0).float()
+    h = _start(model, 4, fp64=False) * torch.tensor([1e-9, 1.0, 1e9, 1.0]).view(4, 1, 1, 1)
+    scale = torch.ones(4, 3)
+    scale[3] = 1e9
+    out = rollout_imex_diff(model, h, _box(2, False).expand(4, 2), 1.0, 0.01, 3, kB=KB, m_stab="mean",
+                            density_scale=scale, row_steps=torch.tensor([1, 3, 3, 3]))
+    assert out.steps_ok.tolist() == [1, 3, 3, 3] and not out.fail_kind.any()
 
 
 def test_a_record_must_fit_the_option():
@@ -714,6 +752,20 @@ def test_a_mask_with_both_of_two_conjugate_modes_or_an_inner_mode_is_taken():
         got = rollout_imex(model, h, _box(ndim), 1.0, 0.003, 2, m_stab="mean", keep_modes=_mask(change, h.shape[2:]),
                            **SCHEME)
         assert int((got[-1, 0] == 0).sum()) == len(change)
+
+
+def test_on_an_odd_grid_the_last_column_is_no_nyquist_line():
+    model = NdimToyModel((8, 9), 2, nyquist_mask=True, kappa=0.3, kB=KB).double()
+    h = _start(model)
+    assert h.shape[-2:] == (8, 5)
+    for change, taken in [([(2, 4)], True), ([(2, 0), (6, 0)], True), ([(2, 0)], False)]:
+        run = lambda: rollout_imex(model, h, _box(2), 1.0, 0.003, 1, m_stab="mean", **SCHEME,
+                                   keep_modes=_mask(change, (8, 5)))
+        if taken:
+            assert int((run()[-1, 0] == 0).sum()) == len(change)
+        else:
+            with pytest.raises(ValueError, match="index 0 of the last axis"):
+                run()
 
 
 @pytest.mark.parametrize("kw, error, message", [

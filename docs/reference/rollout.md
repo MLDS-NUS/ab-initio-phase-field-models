@@ -109,9 +109,9 @@ declares none. See [functional.md](functional.md#two-dimensions).
 
 ### The stabiliser: `m_stab="bound"`, refreshes and the log
 
-These keyword arguments of `rollout_imex` extend how `M_s` and `H` are frozen. Each is off by default, and a call
-that leaves them off is the scheme above, bit for bit. They are rollout options: `"bound"` is accepted by
-`rollout_imex` only. `Noise.m_stab` still declares `mean` or `max` (and its refusal names those two), and the
+These keyword arguments of `rollout_imex` extend how `M_s` and `H` are frozen, and `keep_modes` what is kept after a
+step. Each is off by default, and a call that leaves them off is the scheme above, bit for bit. They are rollout
+options: of the functions here `rollout_imex` and `rollout_imex_diff` take all of them. `Noise.m_stab` still declares `mean` or `max` (and its refusal names those two), and the
 drivers and the CLI pass neither these arguments nor `"bound"`.
 
 | `M_s` source | frozen at |
@@ -173,13 +173,20 @@ ratios against `M_bar`), `cond` (`M_bar`'s condition number, `inf` if it is not 
 and `ratio_after` (the cells' largest ratio against `M_s`, `r_raw / (bound_margin * r_used)` up to rounding).
 With `None` nothing extra is computed.
 
+`aipf.rollout.bound_ratio(model, rho_hat, T, *, clamp_rho=None)` computes the same quantities of `"bound"` from one state
+without rolling out: `r_raw`, `r_used`, `cell`, `ratios` (float64 on the grid), `M_bar`, `cond`, `floored` and
+`M_s` at `bound_margin = 1`. A caller can check the states of a `"mean"` run with it: where `r_raw > 2` at a stiff
+`dt`, `"mean"` over-corrects. `aipf.rollout.imex.generalised_ratios(M_bar, cells)` is the per-cell ratio.
+`tests/unit/test_rollout_bound_stabiliser.py` checks `r` against `scipy.linalg.eigh(M_cell, M_bar)`, a singular
+`M_bar`, the refresh against the chained calls and a stiff case where `"mean"` blows up and `"bound"` does not.
+
 **`stabiliser_hessian`.** `H(k) = Hess f_loc(rho_bar) + W(k)` has negative eigenvalues where the uniform state at
 `rho_bar` is unstable. An eigenvalue of `dt k^2 M_s H` can then come close to -1, `A` is nearly singular, and the
 increment of that mode is multiplied by a large number in every step. A smaller `dt` only moves the resonance to
 another `k`. `stabiliser_hessian` replaces `H` by a matrix without negative eigenvalues, in `A` and in the explicit
 term alike. Every eigenvalue of `A` is then at least 1 up to round-off. The step can be written
-`rho + dt A^-1 F(rho)`, so the drift and the states where it vanishes do not change; an unstable mode still grows,
-at the rate of the explicit scheme or slower.
+`rho + dt A^-1 F(rho)`, so the drift and the states where it vanishes do not change. An unstable mode still grows; where
+`M_s` is a multiple of `M(rho_bar)` (`"mean"` and `"bound"`), at the rate of the explicit scheme or slower.
 
 | `stabiliser_hessian` | the negative eigenvalues set to zero | use it when |
 |---|---|---|
@@ -216,6 +223,11 @@ because it slows the present species as well. With `bound_present` the `stabilis
 switch). `r_raw`, `r_used` and `ratio_after` mean what they do above; without the factor `ratio_after` is
 `r_block / bound_margin` wherever `r_block > 1`.
 
+With a mask `M_s` is no longer a multiple of `M_bar`, and then an unstable mode can grow faster than in the explicit
+scheme, with `stabiliser_hessian` and with the factor too. For two species with one nearly absent it was up to 1.6
+times faster per step at a coupling `c` up to 0.6, and 2.7 times up to 0.8; near `c = 1` it can be far more. A smaller
+`dt` brings it back to the explicit rate.
+
 **`keep_modes`.** A bool mask of the half spectrum, `rho_hat0.shape[2:]`, one for all species. After every step the
 modes outside it are set to zero, before the state projection. It is for a model that was fitted on the modes up to
 some `k_max` and does not damp the ones beyond. The modes up to `k_max` in a reference box are
@@ -227,13 +239,6 @@ The mask does not follow the box, so no mode enters or leaves at the edge when t
 another shape, one without `k = 0`, and one that keeps a mode and not its complex conjugate, where the half spectrum
 holds both. The start state is not changed. The projection acts last, so a state it had to change has small amplitudes
 outside the mask until the next step.
-
-`aipf.rollout.bound_ratio(model, rho_hat, T, *, clamp_rho=None)` computes the same quantities from one state
-without rolling out: `r_raw`, `r_used`, `cell`, `ratios` (float64 on the grid), `M_bar`, `cond`, `floored` and
-`M_s` at `bound_margin = 1`. A caller can check the states of a `"mean"` run with it: where `r_raw > 2` at a stiff
-`dt`, `"mean"` over-corrects. `aipf.rollout.imex.generalised_ratios(M_bar, cells)` is the per-cell ratio.
-`tests/unit/test_rollout_bound_stabiliser.py` checks `r` against `scipy.linalg.eigh(M_cell, M_bar)`, a singular
-`M_bar`, the refresh against the chained calls and a stiff case where `"mean"` blows up and `"bound"` does not.
 
 ## Gradients through a rollout: `rollout_imex_diff`
 
@@ -257,7 +262,7 @@ training on short rollouts. `rollout_imex`, `rollout_speedup` and `aipf train` d
 | `keep_modes` | as above, one mask for all rows |
 | `state_floor` | the lowest density of the state after each step; 0 is off. See below |
 | `save_every` | the start state and every `save_every`-th step are returned, and the last |
-| `checkpoint` | take each step again in the backward pass: the graph then holds the states alone, for about a third more time. First derivatives, with respect to the start state and the model's parameters |
+| `checkpoint` | take each step again in the backward pass: the graph then holds the states alone, for 1.5 to 2 times the time. See below |
 | `stabiliser_log` | a list that gets the dict above for every `M_s` computed, with the row's index as `row` |
 | `record_stabiliser`, `frozen_stabiliser` | return what the gradient treats as constant, and use such a record |
 
@@ -288,7 +293,8 @@ kept per volume of a reference cell while the model reads the density in the act
 
 **A density floor.** `state_floor` is `rollout_imex`'s `state_proj="floor"`, `state_clamp=state_floor`,
 `mass_restore="headroom"`: the density is raised to the floor where it is below, and every species' mean is kept. It
-acts last, after `keep_modes`, on the density that the next step reads. With a `density_scale` that is `s[:, i + 1]`
+acts last, after `keep_modes`, on the density that the next step reads. A species whose mean is itself below the floor
+becomes uniform at its mean, below the floor, in `rollout_imex` too. With a `density_scale` that is `s[:, i + 1]`
 times the state after step `i + 1`, so the scale needs one more entry for the state after the last step. A row that is
 nowhere below the floor does not change by a bit when another row is.
 
@@ -296,12 +302,21 @@ nowhere below the floor does not change by a bit when another row is.
 `M_s` was refused (where `rollout_imex` raises) or is not finite, 2 where a step gave a state that is not finite or
 that has diverged: the sum of its modes' moduli is above `finfo.max ** 0.2` times that of the start state (5e7 in
 float32, 4e61 in float64). `rollout_imex` goes on from such a state; here its derivative could overflow and make the
-gradient of the parameters, which all rows share, NaN. No warning is given for a large `r`; it is in the log.
+gradient of the parameters, which all rows share, NaN. The limit is relative, so it needs a start state that is a
+density: a field with zero mean and only round-off in it can grow past it and still be small. No warning is given for a large `r`; it is in the log.
 `steps_ok` counts the steps before that. Its states up to there are kept, the later ones are zero and carry no
 gradient, and no infinite number of its last step enters the graph.
 
-A species may be absent with a density of exactly zero. The mobility has the factor `sqrt(rho)`, and its derivative at
-zero, which would be infinite, is taken as 0: such a species has no flux and stays at zero.
+**An absent species.** The mobility has the factor `sqrt(rho)`, whose derivative at a density of exactly zero is
+infinite; it is taken as 0 there, so the gradient is finite. It need not be useful: round-off moves such a density away
+from zero (with `"bound"` to 1e-7 in six steps in a test, with a long step farther), and the derivative at the tiny
+densities it passes is very large. Use a `state_floor` above 0, which makes the species uniform again after every step,
+or a small positive mean.
+
+**`checkpoint=True`** gives first derivatives only, with respect to the start state and `model.parameters()`. The model
+must not change between the call and the backward pass. A parameter that was changed in place, another set of parameters
+(`torch.func.functional_call`) and a trainable tensor that is not a registered parameter are errors in the backward
+pass; a changed buffer is not noticed.
 
 There is no noise, `clamp_rho`, `v_ext` or `kbt_field`, and a model with a `stabilizer_mobility` hook is refused.
 `tests/unit/test_rollout_imex_diff.py` and `tests/unit/test_rollout_stabiliser_options.py` check all of this, the

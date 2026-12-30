@@ -386,6 +386,29 @@ def test_a_parameter_changed_before_the_recomputation_is_an_error():
         value.backward()
 
 
+def test_checkpoint_refuses_what_it_would_lose():
+    """A trainable tensor that is not a parameter of the model, another set of parameters, and a second derivative."""
+    model, h, loss = _problem(2, 2)
+    start = h.clone().requires_grad_(True)
+    grad = torch.autograd.grad(loss(start, checkpoint=True)[0], start, create_graph=True)[0]
+    with pytest.raises(RuntimeError, match="once_differentiable|does not require grad"):
+        grad.abs().sum().backward()
+
+    params = {name: (1.0 * p).detach().requires_grad_(True) for name, p in model.named_parameters()}
+    with torch.nn.utils.stateless._reparametrize_module(model, params):
+        value, _ = loss(h, checkpoint=True)
+    with pytest.raises(RuntimeError, match="not those of the call"):
+        value.backward()
+
+    gain, mobility = torch.tensor(1.1, dtype=torch.float64, requires_grad=True), model.mobility
+    model.mobility = lambda rho, T: gain * mobility(rho, T)
+    value, _ = loss(h, checkpoint=True)
+    with pytest.raises(RuntimeError, match="not among model.parameters"):
+        value.backward()
+    loss(h, checkpoint=False)[0].backward()
+    assert float(gain.grad.abs()) > 0.0
+
+
 def test_a_run_on_its_own_record_is_the_same_run():
     model, h, loss = _problem(2, 3)
     got = []
@@ -698,6 +721,28 @@ def test_a_subclass_that_overrides_one_potential_only_is_refused(override):
     model.f_local.__class__ = Shifted
     with pytest.raises(ValueError, match="override both"):
         rollout_imex_diff(model, _start(model), _box(2)[None], 1.0, 0.02, 1, kB=KB, m_stab="mean")
+
+
+def test_the_two_potentials_are_compared_where_the_first_step_reads_them():
+    """They differ above 1.05 only, which the start state reaches in one cell of eight or with its scale; a row that is
+    not finite does not hide it."""
+    model = _model(2, 2)
+
+    class Shifted(FLocal):
+        def mu_pointwise(self, rho, kBT):
+            return FLocal.mu_pointwise(self, rho, kBT) + (rho - 1.05).clamp(min=0.0)
+
+    model.f_local.__class__ = Shifted
+    h = _start(model, 2)
+    kw = dict(kB=KB, m_stab="mean")
+    boxes = _box(2).expand(2, 2)
+    rollout_imex_diff(model, h, boxes, 1.0, 0.003, 1, **kw)
+    scale = torch.tensor([[1.0], [2.0]], dtype=torch.float64)
+    bad = h.clone()
+    bad[0] = float("nan")
+    for state in (h, bad):
+        with pytest.raises(ValueError, match="override both"):
+            rollout_imex_diff(model, state, boxes, 1.0, 0.003, 1, density_scale=scale, **kw)
 
 
 def test_wrong_types_and_mixed_precision_are_refused():

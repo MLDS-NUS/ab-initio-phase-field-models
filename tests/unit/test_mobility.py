@@ -317,7 +317,7 @@ def test_the_derivative_at_zero_density_is_finite_and_elsewhere_the_same(prefact
     M = model(x, T)
     assert torch.equal(M.detach(), model(rho, T))
     grad = torch.autograd.grad((weight * M).sum(), x)[0]
-    assert torch.isfinite(grad).all()
+    assert torch.isfinite(grad).all() and float(grad[0, 1]) == 0.0
     eps, central = 1e-6, torch.zeros_like(rho)
     for i in range(3):
         up, down = rho.clone(), rho.clone()

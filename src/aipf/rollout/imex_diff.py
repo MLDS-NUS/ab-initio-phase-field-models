@@ -187,8 +187,12 @@ def _check_mu(model, rho_hat, ops, kBT) -> None:
         kBT = kBT[:, None].expand(rho.shape[:2]).reshape(-1)
         rho = rho.reshape(-1, n)
         want, got = model.f_local.mu_pointwise(rho, kBT), model.f_local.mu_pointwise_diff(rho, kBT)
+        finite = torch.isfinite(want).all(-1)                       # a row that starts non-finite ends later
+        if not bool(finite.any()):
+            return
+        want, got = want[finite], got[finite]
         off = float((got - want).abs().max())
-        if off > math.sqrt(torch.finfo(want.dtype).eps) * float(want.abs().max()):
+        if not off <= math.sqrt(torch.finfo(want.dtype).eps) * float(want.abs().max()):
             raise ValueError(
                 f"{type(model.f_local).__name__}: mu_pointwise_diff differs from mu_pointwise by {off:.2g} on the "
                 f"start state, so the rollout would be another model's; a subclass that overrides one of them must "
@@ -282,31 +286,53 @@ def _inverse_rows(A: torch.Tensor) -> torch.Tensor:
     return in_matrix_batches(inverse, A)
 
 
+def _check_leaves(out: torch.Tensor, known) -> None:
+    """Refuse a graph that ends in a trainable tensor other than ``known``: its gradient would be lost."""
+    known, seen, stack = {id(t) for t in known}, set(), [out.grad_fn]
+    while stack:
+        node = stack.pop()
+        if node is None or node in seen:
+            continue
+        seen.add(node)
+        leaf = getattr(node, "variable", None)
+        if leaf is not None and id(leaf) not in known:
+            raise RuntimeError(
+                f"checkpoint=True: a step reads a trainable tensor of shape {tuple(leaf.shape)} that was not among "
+                f"model.parameters() at the call, and its gradient would be lost; register it as a parameter of the "
+                f"model, or use checkpoint=False")
+        stack.extend(edge[0] for edge in node.next_functions)
+
+
 class _Recomputed(torch.autograd.Function):
     """``step(*args)`` without its graph: the backward pass takes the step again. ``tensors``: the ``count`` arguments
-    of ``step`` (a tensor or ``None``), then the parameters it reads. ``torch.utils.checkpoint`` would keep most of
-    the graph here, because the step differentiates the free energy inside and so reads its own saved tensors."""
+    of ``step`` (a tensor or ``None``), then ``scheme.parameters``. ``torch.utils.checkpoint`` would keep most of the
+    graph here, because the step differentiates the free energy inside and so reads its own saved tensors."""
 
     @staticmethod
-    def forward(ctx, step, count: int, *tensors):
-        ctx.step, ctx.count = step, count
+    def forward(ctx, step, scheme, count: int, *tensors):
+        ctx.step, ctx.scheme, ctx.count = step, scheme, count
         ctx.save_for_backward(*tensors)                 # and an error if one is changed in place before the backward
         return step(*tensors[:count])
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        needs, tensors = ctx.needs_input_grad[2:], ctx.saved_tensors
+        needs, tensors, parameters = ctx.needs_input_grad[3:], ctx.saved_tensors, ctx.scheme.parameters
+        if [id(p) for p in parameters] != [id(p) for p in ctx.scheme.model.parameters() if p.requires_grad]:
+            raise RuntimeError("checkpoint=True: the model's trainable parameters are not those of the call, so the "
+                               "step cannot be taken again; use checkpoint=False (with torch.func.functional_call too)")
         args = [t if t is None else t.detach().requires_grad_(need) for t, need in zip(tensors[:ctx.count], needs)]
+        args[0].requires_grad_(True)            # else mu_pointwise_diff differentiates at a leaf of its own
         with torch.enable_grad():
             out = ctx.step(*args)
-        inputs = [t for t, need in zip((*args, *tensors[ctx.count:]), needs) if need]
+        inputs = [t for t, need in zip((*args, *parameters), needs) if need]
+        _check_leaves(out, (*args, *parameters))
         grads = iter(torch.autograd.grad(out, inputs, grad, allow_unused=True))
-        return (None, None, *(next(grads) if need else None for need in needs))
+        return (None, None, None, *(next(grads) if need else None for need in needs))
 
 
-def _recomputed(step, args, parameters=()) -> torch.Tensor:
-    return _Recomputed.apply(step, len(args), *args, *parameters)
+def _recomputed(step, scheme, args) -> torch.Tensor:
+    return _Recomputed.apply(step, scheme, len(args), *args, *scheme.parameters)
 
 
 class _Scheme:
@@ -365,6 +391,15 @@ class _Scheme:
         kmag = torch.sqrt(k_squared(self.ops.k_axes(boxes)))[:, 0]
         return (kmag * kmag).unsqueeze(-1).unsqueeze(-1), self.model.kernel.w_hat(kmag)
 
+    @torch.no_grad()
+    def check_kernel(self, boxes, built) -> None:
+        """:func:`~aipf.rollout.imex._check_kernel_psd` on ``W_hat`` at every wavenumber of ``boxes``, once each."""
+        k2, W_k = built or self.wavevectors(boxes)
+        k, at = k2.flatten().sort()
+        new = torch.ones_like(at, dtype=torch.bool)
+        new[1:] = k[1:] != k[:-1]
+        _check_kernel_psd(W_k.reshape(-1, self.n, self.n)[at[new]])
+
     def correction(self, Hb, W_k) -> Tuple[torch.Tensor, List[dict]]:
         """What ``stabiliser_hessian`` adds to ``H``, a constant, and each row's entries for the log."""
         H = Hb if self.stabiliser_hessian == "psd_local" else self.hessian(W_k, Hb, None)
@@ -404,8 +439,9 @@ class _Scheme:
 
     def floored(self, v, s, floor: float, recompute: bool) -> torch.Tensor:
         """The states ``v`` with ``s v >= floor`` in every cell and ``k = 0`` as it was (:func:`project_state` with
-        ``"floor"``). A row that is nowhere below the floor is returned untouched: ``project_state`` repeats its pass
-        for a whole batch, which would change that row by round-off."""
+        ``"floor"``); a species whose mean is below the floor becomes uniform at its mean. A row that is nowhere below
+        the floor is returned untouched: ``project_state`` repeats its pass for a whole batch, which would change that
+        row by round-off."""
         u = v if s is None else s * v
         with torch.no_grad():
             lowest = self.ops.irfft(u * self.N).flatten(1).amin(-1)
@@ -415,7 +451,7 @@ class _Scheme:
             return v
         u = u.index_select(0, at)
         if recompute:
-            p = _recomputed(lambda x: project_state(x, self.ops, floor, state_proj="floor"), (u,))
+            p = _recomputed(lambda x: project_state(x, self.ops, floor, state_proj="floor"), self, (u,))
         else:
             p = project_state(u, self.ops, floor, state_proj="floor")
         if s is not None:
@@ -549,11 +585,6 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
         return torch.tensor(positions, dtype=torch.long, device=device)
 
     with scheme.reading():
-        if stabiliser_hessian == "psd_local":
-            # a check of the model: at the first boxes, and at the smallest ones, whose wavenumbers reach farthest
-            for box in (box_path[:, 0], box_path.amin(1))[:2 if any(box_moved) else 1]:
-                with torch.no_grad():
-                    _check_kernel_psd(scheme.wavevectors(box)[1])
         for step in range(1, n_steps + 1):
             i = step - 1
             keep = [j for j, b in enumerate(rows) if last[b] >= step]
@@ -594,6 +625,8 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                         Hb = _hessian_rows(model, scheme.mean(u), kBT_all[at])
                     if not recompute and (first or box_moved[i]):
                         k2, W_k = scheme.wavevectors(box)
+                    if stabiliser_hessian == "psd_local" and (step == 1 or box_moved[i]):
+                        scheme.check_kernel(box, None if recompute else (k2, W_k))
                     if frozen_C is not None:
                         C = frozen_C[i, at]
                     elif stabiliser_hessian is not None and (
@@ -608,7 +641,7 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                         stabiliser_log.extend(entries)
                         entries = []
                     if recompute:
-                        out = _recomputed(scheme.whole_step, (u, box, T_t, dt_t, M_s, Hb, C), scheme.parameters)
+                        out = _recomputed(scheme.whole_step, scheme, (u, box, T_t, dt_t, M_s, Hb, C))
                     else:
                         if first or box_moved[i] or scale_moved[i] or new_M:
                             A_inv, MH = scheme.operators(M_s, W_k, Hb, C, k2, dt_t)
