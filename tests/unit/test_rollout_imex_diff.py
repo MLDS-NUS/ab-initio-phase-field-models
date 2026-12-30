@@ -386,6 +386,24 @@ def test_a_parameter_changed_before_the_recomputation_is_an_error():
         value.backward()
 
 
+def test_checkpoint_refuses_a_frozen_parameter_that_was_changed_or_replaced():
+    model, h, loss = _problem(2, 2)
+    frozen = list(model._mobility.parameters())
+    for p in frozen:
+        p.requires_grad_(False)
+    value, _ = loss(h, checkpoint=True)
+    value.backward()
+    value, _ = loss(h, checkpoint=True)
+    frozen[0].mul_(1.3)
+    with pytest.raises(RuntimeError, match="not those of the call"):
+        value.backward()
+    other = {name: 1.3 * p for name, p in model.named_parameters() if not p.requires_grad}
+    with torch.nn.utils.stateless._reparametrize_module(model, other):
+        value, _ = loss(h, checkpoint=True)
+    with pytest.raises(RuntimeError, match="not those of the call"):
+        value.backward()
+
+
 def test_checkpoint_refuses_what_it_would_lose():
     """A trainable tensor that is not a parameter of the model, another set of parameters, and a second derivative."""
     model, h, loss = _problem(2, 2)
@@ -740,6 +758,8 @@ def test_the_two_potentials_are_compared_where_the_first_step_reads_them():
     scale = torch.tensor([[1.0], [2.0]], dtype=torch.float64)
     bad = h.clone()
     bad[0] = float("nan")
+    out = rollout_imex_diff(_model(2, 2), bad, boxes, 1.0, 0.003, 1, density_scale=scale, **kw)       # the right model
+    assert out.steps_ok.tolist() == [0, 1]
     for state in (h, bad):
         with pytest.raises(ValueError, match="override both"):
             rollout_imex_diff(model, state, boxes, 1.0, 0.003, 1, density_scale=scale, **kw)

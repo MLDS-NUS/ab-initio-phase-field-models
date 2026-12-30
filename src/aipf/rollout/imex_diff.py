@@ -311,6 +311,7 @@ class _Recomputed(torch.autograd.Function):
     @staticmethod
     def forward(ctx, step, scheme, count: int, *tensors):
         ctx.step, ctx.scheme, ctx.count = step, scheme, count
+        ctx.model = [(p, p._version, p.requires_grad) for p in scheme.model.parameters()]
         ctx.save_for_backward(*tensors)                 # and an error if one is changed in place before the backward
         return step(*tensors[:count])
 
@@ -318,9 +319,13 @@ class _Recomputed(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         needs, tensors, parameters = ctx.needs_input_grad[3:], ctx.saved_tensors, ctx.scheme.parameters
-        if [id(p) for p in parameters] != [id(p) for p in ctx.scheme.model.parameters() if p.requires_grad]:
-            raise RuntimeError("checkpoint=True: the model's trainable parameters are not those of the call, so the "
-                               "step cannot be taken again; use checkpoint=False (with torch.func.functional_call too)")
+        now = list(ctx.scheme.model.parameters())
+        if len(now) != len(ctx.model) or any(
+                p is not q or p._version != version or p.requires_grad != trained
+                for p, (q, version, trained) in zip(now, ctx.model)):
+            raise RuntimeError("checkpoint=True: the model's parameters, trained or frozen, are not those of the call, "
+                               "so the step cannot be taken again; use checkpoint=False (with "
+                               "torch.func.functional_call too)")
         args = [t if t is None else t.detach().requires_grad_(need) for t, need in zip(tensors[:ctx.count], needs)]
         args[0].requires_grad_(True)            # else mu_pointwise_diff differentiates at a leaf of its own
         with torch.enable_grad():

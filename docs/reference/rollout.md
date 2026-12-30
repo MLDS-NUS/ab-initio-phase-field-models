@@ -314,9 +314,9 @@ densities it passes is very large. Use a `state_floor` above 0, which makes the 
 or a small positive mean.
 
 **`checkpoint=True`** gives first derivatives only, with respect to the start state and `model.parameters()`. The model
-must not change between the call and the backward pass. A parameter that was changed in place, another set of parameters
-(`torch.func.functional_call`) and a trainable tensor that is not a registered parameter are errors in the backward
-pass; a changed buffer is not noticed.
+must not change between the call and the backward pass. A parameter, trained or frozen, that was changed in place,
+another set of parameters (`torch.func.functional_call`) and a trainable tensor that is not a registered parameter are
+errors in the backward pass; a changed buffer is not noticed.
 
 There is no noise, `clamp_rho`, `v_ext` or `kbt_field`, and a model with a `stabilizer_mobility` hook is refused.
 `tests/unit/test_rollout_imex_diff.py` and `tests/unit/test_rollout_stabiliser_options.py` check all of this, the

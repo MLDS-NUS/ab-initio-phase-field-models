@@ -195,6 +195,9 @@ def test_a_kernel_with_a_negative_eigenvalue_needs_psd_total():
     with pytest.raises(ValueError, match="'psd_total'"):
         rollout_imex_diff(model, h, path, 1.0, 0.1, 3, kB=KB, stabiliser_hessian="psd_local", **kw)
     rollout_imex_diff(model, h, path, 1.0, 0.1, 3, kB=KB, stabiliser_hessian="psd_local", row_steps=[2], **kw)
+    two = torch.cat([path[:, :1].expand(1, 3, 2), path])                  # in the second row alone
+    with pytest.raises(ValueError, match="'psd_total'"):
+        rollout_imex_diff(model, torch.cat([h, h]), two, 1.0, 0.1, 3, kB=KB, stabiliser_hessian="psd_local", **kw)
 
 
 @pytest.mark.parametrize("option", PSD)
