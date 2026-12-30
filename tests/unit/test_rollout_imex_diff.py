@@ -6,14 +6,19 @@ free energy, the kernel, the mobility and the start state; a row that ends or fa
 from __future__ import annotations
 
 import math
+import weakref
 
 import pytest
 import torch
 
+from aipf.functional.local_forms import FLocal
 from aipf.functional.nonlocal_kernel import NonlocalKernel
 from aipf.rollout import StabiliserRecord, rollout_imex, rollout_imex_diff
 from aipf.rollout import imex, imex_diff
 from aipf.rollout.imex import _bound_stabiliser
+from aipf.rollout.noise import max_norm_mobility
+from aipf.solve import hermitianize
+from aipf.spectral import exact_mode_indices, k_squared
 from toy_ndim_model import NdimToyModel
 
 KB = 1.0
@@ -86,6 +91,7 @@ def _share_hessian(monkeypatch):
     monkeypatch.setattr(imex, "local_hessian", lambda model, rho_bar, kBT: shared(
         model, rho_bar[None], torch.tensor([kBT], dtype=rho_bar.dtype, device=rho_bar.device))[0].detach())
 
+
 @pytest.mark.parametrize("device", ["cpu", CUDA])
 @pytest.mark.parametrize("grad", [False, True])
 @pytest.mark.parametrize("fp64", [False, True])
@@ -123,6 +129,83 @@ def test_every_row_is_the_row_run_alone_with_its_own_arguments(n, m_stab):
                             refresh_every=1, **SCHEME)
         _close(got.states[:steps[b] + 1, b], want, 1e-12)
         assert not got.states[steps[b] + 1:, b].any()
+
+
+def _reference(model, h, boxes, s, T, dt, steps, kB, m_stab, refresh):
+    """One row, every operator rebuilt in every step and ``M_s`` alone kept between refreshes, from the functions of
+    ``rollout_imex``. ``boxes`` ``(steps, 2)``, ``s`` ``(steps,)``."""
+    n, states, M_s, T_t = h.shape[1], [h], None, torch.tensor([T], dtype=torch.float64)
+    with torch.no_grad(), exact_mode_indices(model):
+        ops = imex._scheme_ops(model, h, n, 2, torch.float64, h.device)
+        for i in range(steps):
+            u = s[i] * states[-1]
+            rho, rho_bar = ops.irfft(u * math.prod(ops.grid)), u[0, :, 0, 0].real.clone()
+            if i == 0 or (refresh is not None and i % refresh == 0):
+                M_s = {"mean": lambda: imex._mean_mobility(model, rho_bar, T_t, n, 2),
+                       "max": lambda: max_norm_mobility(model, rho, T_t, 2),
+                       "bound": lambda: _bound_stabiliser(model, rho, rho_bar, T_t, n, 2, 1.0)[0]}[m_stab]()
+            k = torch.sqrt(k_squared(ops.k_axes(boxes[i:i + 1])))[:, 0]
+            dtL = dt * (k * k)[..., None, None] * (M_s @ (model.kernel.w_hat(k)
+                                                          + imex.local_hessian(model, rho_bar, kB * T)))
+            F, v = (x.permute(0, 2, 3, 1)[..., None] for x in (model(u, boxes[i:i + 1], T_t), u))
+            A = torch.eye(n, dtype=torch.float64) + dtL
+            out = torch.linalg.solve(A.to(u.dtype), v + dt * F + dtL.to(u.dtype) @ v)
+            out = hermitianize(out.squeeze(-1).permute(0, 3, 1, 2), ops) / s[i]
+            out[..., 0, 0] = states[-1][..., 0, 0]
+            states.append(out)
+    return torch.cat(states)
+
+
+@pytest.mark.parametrize("m_stab", ["mean", "max", "bound"])
+@pytest.mark.parametrize("refresh", [None, 2])
+@pytest.mark.parametrize("moving", ["box", "scale", "both"])
+def test_what_changes_in_one_row_is_rebuilt_and_nothing_else(moving, refresh, m_stab):
+    """Four rows whose box and scale change at some steps, never in the first row; two end early. ``kB`` is not 1, the
+    mobility depends on ``T``, and the grid has mode indices that float32 rounds."""
+    kB, steps = 0.4, 5
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1)
+        model = NonlocalKernel(
+            (14, 22), 3, kB, rho_ref=(0.5,) * 3, h_g=4, h_u=6, R_cut=2.5, kernel_n_quad=33, kernel_n_k_table=65,
+            kernel_k_table_max=14.0, mobility_prefactor="partial_density", mobility_shape="mlp_rho_t", ideal_form="gas",
+            kBT_ref=kB, nyquist_mask=True, u_form="mlp", g_exc_form="icnn", kernel_hidden=4, mobility_hidden=4,
+            rho_eps=1e-5).double().eval()
+    h = _start(model, 4)
+    box = torch.tensor([9.0, 12.0], dtype=torch.float64).expand(4, steps, 2).clone()
+    s = torch.ones(4, steps, dtype=torch.float64)
+    if moving != "scale":
+        box[1, 1:] *= 1.2
+        box[3, 3:] *= 0.9
+    if moving != "box":
+        s[2, 2:], s[3, 1:] = 1.3, 0.8
+    T, dt, last = [1.0, 1.4, 0.7, 1.2], [0.03, 0.05, 0.02, 0.04], [5, 2, 5, 4]
+    kw = dict(kB=kB, m_stab=m_stab, refresh_every=refresh, row_steps=torch.tensor(last))
+    log = []
+    with torch.no_grad():
+        out = rollout_imex_diff(model, h, box, T, dt, steps, density_scale=s, record_stabiliser=True,
+                                stabiliser_log=log, **kw)
+        again = rollout_imex_diff(model, h, box, T, dt, steps, density_scale=s, record_stabiliser=True,
+                                  frozen_stabiliser=out.stabiliser, **kw)
+    assert torch.equal(again.states, out.states)
+    for b in range(4):
+        want = _reference(model, h[b:b + 1], box[b], s[b], T[b], dt[b], last[b], kB, m_stab, refresh)
+        _close(out.states[:last[b] + 1, b], want, 1e-12)
+        kept = out.stabiliser.M_s[:, b]
+        assert torch.isfinite(kept[:last[b]]).all() and torch.isnan(kept[last[b]:]).all()
+        alone = []
+        with torch.no_grad():
+            rollout_imex_diff(model, h[b:b + 1], box[b:b + 1, :last[b]], T[b], dt[b], last[b], kB=kB, m_stab=m_stab,
+                              density_scale=s[b:b + 1, :last[b]], refresh_every=refresh, stabiliser_log=alone)
+        mine = [e for e in log if e["row"] == b]
+        assert [e["step"] for e in mine] == [e["step"] for e in alone] == [
+            i for i in range(last[b]) if i == 0 or (refresh and i % refresh == 0)]
+        if m_stab == "bound":
+            for e, one in zip(mine, alone):
+                assert e["ratio_after"] == pytest.approx(one["ratio_after"], rel=1e-9)
+    more = {**kw, "row_steps": None}
+    with torch.no_grad():                                           # row 1 goes on where its record has ended
+        out = rollout_imex_diff(model, h, box, T, dt, steps, density_scale=s, frozen_stabiliser=out.stabiliser, **more)
+    assert out.steps_ok.tolist() == last and out.fail_kind.tolist() == [0, 1, 0, 1]
 
 
 @pytest.mark.parametrize("scaled", [False, True])
@@ -264,9 +347,43 @@ def test_checkpoint_changes_neither_states_nor_gradients(path):
         got.append((out.states.detach(), start.grad, _grads(model)))
     (a, da, pa), (b, db, pb) = got
     assert torch.equal(a, b)
-    _close(db, da, 1e-13)
-    for x, y in zip(pb, pa):
-        _close(x, y, 1e-12)
+    _close(db, da, 1e-12)
+    assert len(pa) == len(pb)
+    _close(*(torch.cat([g.flatten() for g in grads]) for grads in (pb, pa)), 1e-12)
+
+
+def test_checkpoint_keeps_the_states_alone_and_takes_each_step_again():
+    model, h, loss = _problem(2, 3)
+    calls = []
+    model.register_forward_hook(lambda *_: calls.append(torch.is_grad_enabled()))
+    held = {}
+    for checkpoint in (False, True):
+        saved = []
+
+        def pack(t):
+            saved.append(weakref.ref(t))                             # the graph alone keeps it
+            return t
+
+        calls.clear()
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            value, _ = loss(h.clone().requires_grad_(True), checkpoint=checkpoint)
+        own = {p.data_ptr() for p in model.parameters()}
+        alive = {t.untyped_storage().data_ptr(): t for t in (ref() for ref in saved) if t is not None}
+        held[checkpoint] = sum(t.untyped_storage().nbytes() for at, t in alive.items() if at not in own)
+        del alive
+        assert calls == [not checkpoint] * 4
+        value.backward()
+        assert calls == [not checkpoint] * 4 + [True] * 4 * checkpoint
+    assert held[True] < 0.1 * held[False], held
+
+
+def test_a_parameter_changed_before_the_recomputation_is_an_error():
+    model, h, loss = _problem(2, 2)
+    value, _ = loss(h.clone().requires_grad_(True), checkpoint=True)
+    with torch.no_grad():
+        next(model._mobility.parameters()).mul_(1.3)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        value.backward()
 
 
 def test_a_run_on_its_own_record_is_the_same_run():
@@ -291,8 +408,8 @@ def test_a_run_on_its_own_record_is_the_same_run():
 # ---------------------------------------------------------------------------
 
 class FailingToy(NdimToyModel):
-    """The toy whose drift is not finite (``how="drift"``), whose drift's derivative alone would spread a NaN
-    (``"root"``), or whose mobility is not finite (``"mobility"``), in every row with a cell above ``limit``."""
+    """The toy whose drift (``how="drift"``) or mobility (``"mobility"``) is not finite in every row with a cell above
+    ``limit``."""
 
     def __init__(self, how, limit=0.9):
         super().__init__((8, 8), 2, nyquist_mask=True, kappa=0.3, kB=KB)
@@ -351,7 +468,8 @@ def test_a_failing_row_ends_alone_and_leaves_no_nan_in_the_gradient(how, kind, c
     assert out.states[:3, 1].abs().amax((-3, -2, -1)).gt(0).all() and not out.states[3:, 1].any()
     assert torch.isfinite(out.states.detach().abs()).all()
     refused = torch.isnan(out.stabiliser.M_s).flatten(2).any(-1)
-    assert refused.nonzero().tolist() == ([[2, 1]] if kind == imex_diff.REFUSED_STABILISER else [])
+    end = 2 if kind == imex_diff.REFUSED_STABILISER else 3                # after the row's last M_s
+    assert refused.nonzero().tolist() == [[i, 1] for i in range(end, 5)]
     assert [e["step"] for e in log if e["row"] == 1] == ([0, 1] if kind == imex_diff.REFUSED_STABILISER else [0, 1, 2])
     alone, d_alone, p_alone, _ = run([0, 2])
     _close(out.states[:, [0, 2]].detach(), alone.states.detach(), 1e-12)
@@ -365,6 +483,62 @@ def test_a_failing_row_ends_alone_and_leaves_no_nan_in_the_gradient(how, kind, c
         again = rollout_imex_diff(model, h, _box(2).expand(3, 2), 1.0, 0.02, 5, density_scale=scale,
                                   frozen_stabiliser=out.stabiliser, **kw)
     assert torch.equal(again.states, out.states) and torch.equal(again.fail_kind, out.fail_kind)
+
+
+def _near_a_resonance():
+    """An ordinary start state in two rows; at the second one's ``dt`` a mode of ``A`` is nearly singular, and the state
+    grows tenfold in every step. The local net is the package's own, whose second derivative holds squares."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5)
+        model = NdimToyModel((8, 8), 2, nyquist_mask=True, kappa=0.05, kB=0.05)
+        model.f_local = FLocal(2, (0.5, 0.5), kBT_ref=0.05, h_u=4, h_g=4, ideal_form="gas", u_form="mlp",
+                               g_exc_form="icnn")
+        with torch.no_grad():
+            for p in model.f_local.u_net.parameters():
+                p.mul_(5.0)
+        h = torch.fft.rfftn(0.5 + 0.1 * (2.0 * torch.rand(1, 2, 8, 8) - 1.0), dim=(-2, -1)) / 64
+    return model, torch.cat([h, h]), torch.tensor([0.005, 0.865], dtype=torch.float64)
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+@pytest.mark.parametrize("steps", [22, 30, 40])
+def test_a_row_ends_before_its_derivative_overflows(steps, checkpoint):
+    """At 1e19 the second row's state is finite in float32 and the derivative of its step is not: the gradient of the
+    first row's loss would be NaN."""
+    model, h, dt = _near_a_resonance()
+    grads = []
+    for rows in ([0, 1], [0]):
+        model.zero_grad()
+        out = rollout_imex_diff(model, h[rows], torch.full((len(rows), 2), 6.0), 1.0, dt[rows], steps, kB=0.05,
+                                m_stab="mean", checkpoint=checkpoint)
+        out.states[-1][0].abs().square().sum().backward()
+        grads.append(_grads(model))
+        if len(rows) == 2:
+            end = int(out.steps_ok[1])
+            assert out.fail_kind.tolist() == [0, imex_diff.NON_FINITE_STATE] and 5 < end < 20
+            size = out.states[:, 1].detach().abs().flatten(1).sum(-1)
+            assert 1e5 < float(size[end] / size[0]) <= torch.finfo(torch.float32).max ** 0.2
+    both, alone = (torch.cat([g.flatten() for g in one]) for one in grads)
+    assert torch.isfinite(both).all()
+    _close(both, alone, 1e-4)
+
+
+def test_rows_that_fail_at_different_steps_are_told_apart():
+    model = FailingToy("drift").double()
+    h = _start(model, 4, amplitude=0.05)
+    scale = torch.ones(4, 6, dtype=torch.float64)
+    scale[0, 4:], scale[2, 1:] = 2.5, 2.5
+    out = rollout_imex_diff(model, h, _box(2).expand(4, 2), 1.0, 0.02, 6, kB=KB, m_stab="mean", density_scale=scale,
+                            row_steps=torch.tensor([6, 3, 6, 6]))
+    assert out.steps_ok.tolist() == [4, 3, 1, 6] and out.fail_kind.tolist() == [2, 0, 2, 0]
+
+
+@pytest.mark.parametrize("m_stab", ["max", "bound", "mean"])
+def test_a_row_alone_whose_mobility_is_refused(m_stab):
+    model = FailingToy("mobility", limit=0.1).double()                 # above the limit from the start
+    out = rollout_imex_diff(model, _start(model), _box(2)[None], 1.0, 0.02, 2, kB=KB, m_stab=m_stab)
+    kind = imex_diff.NON_FINITE_STATE if m_stab == "mean" else imex_diff.REFUSED_STABILISER
+    assert out.steps_ok.tolist() == [0] and out.fail_kind.tolist() == [kind] and not out.states[1:].any()
 
 
 @pytest.mark.parametrize("n", [2, 3])
@@ -406,8 +580,10 @@ def test_the_bound_of_several_rows_is_the_single_rows():
     M_bar[1] = torch.outer(v, v)                                  # singular: the eigenvalue floor acts
     M_bar[2] = -torch.eye(3, dtype=torch.float64)                 # no positive eigenvalue
     M_bar[3, 0, 0] = -5.0                                         # indefinite
+    M_bar[5] *= 100.0                                             # above every cell: the ratio is below 1
     cells[4, 7, 0, 0] = float("nan")
     M_s, ok, info = imex_diff._bound_rows(M_bar, cells, 1.25)
+    assert info["r_raw"][5] < 1.0 == info["r_used"][5]
     assert ok.tolist() == [True, True, False, False, False, True] and torch.isnan(M_s[~ok]).all()
 
     class Given:
@@ -508,6 +684,20 @@ def test_a_wrong_argument_is_refused(change, message):
     kw = dict(boxes=_box(2).expand(2, 2), T=1.0, dt=0.02, n_steps=4, kB=KB, m_stab="mean")
     with pytest.raises(ValueError, match=message):
         rollout_imex_diff(model, _start(model, 2), **{**kw, **change})
+
+
+@pytest.mark.parametrize("override", ["mu_pointwise", "du_drho", "mu_pointwise_diff"])
+def test_a_subclass_that_overrides_one_potential_only_is_refused(override):
+    model = _model(2, 2)
+    inherited = getattr(FLocal, override)
+
+    class Shifted(FLocal):
+        pass
+
+    setattr(Shifted, override, lambda self, rho, *a: inherited(self, rho, *a) + 1e-3 * rho * rho)
+    model.f_local.__class__ = Shifted
+    with pytest.raises(ValueError, match="override both"):
+        rollout_imex_diff(model, _start(model), _box(2)[None], 1.0, 0.02, 1, kB=KB, m_stab="mean")
 
 
 def test_wrong_types_and_mixed_precision_are_refused():

@@ -241,7 +241,8 @@ without rolling out: `r_raw`, `r_used`, `cell`, `ratios` (float64 on the grid), 
 training on short rollouts. `rollout_imex`, `rollout_speedup` and `aipf train` do not call it.
 
     out = rollout_imex_diff(model, rho_hat0, boxes, T, dt, n_steps, kB=kB, m_stab="bound", refresh_every=1)
-    loss = compare(out.states[-1][out.fail_kind == 0], ...)
+    last = out.states[out.steps_ok, torch.arange(len(out.steps_ok))]        # each row's own last state (save_every=1)
+    loss = compare(last[out.fail_kind == 0], ...)
     loss.backward()
 
 | argument | meaning |
@@ -256,7 +257,7 @@ training on short rollouts. `rollout_imex`, `rollout_speedup` and `aipf train` d
 | `keep_modes` | as above, one mask for all rows |
 | `state_floor` | the lowest density of the state after each step; 0 is off. See below |
 | `save_every` | the start state and every `save_every`-th step are returned, and the last |
-| `checkpoint` | recompute each step in the backward pass: less memory, more time |
+| `checkpoint` | take each step again in the backward pass: the graph then holds the states alone, for about a third more time. First derivatives, with respect to the start state and the model's parameters |
 | `stabiliser_log` | a list that gets the dict above for every `M_s` computed, with the row's index as `row` |
 | `record_stabiliser`, `frozen_stabiliser` | return what the gradient treats as constant, and use such a record |
 
@@ -276,8 +277,8 @@ measures something else: record it with
 all that a loss on one drift needs. Through several steps the state depends on the parameters, and
 `d mu / d rho` is then part of the gradient; with the detached potential it is wrong, and nothing shows it. The
 function therefore reads `f_local.mu_pointwise_diff(rho, kBT)`, which has the same values and keeps the dependence. A
-model whose `f_local` has no such method is refused, and so is a model whose `forward` does not read
-`f_local.mu_pointwise`.
+model whose `f_local` has no such method is refused, and so is a model whose two methods differ on the start state (a
+subclass that overrides one of them) or whose `forward` does not read `f_local.mu_pointwise`.
 
 **A box per step.** `k^2` and `W(k)` are rebuilt when the box changes. With `density_scale` `s`, the step from `rho`
 runs on `s rho`, its result is divided by `s`, and the `k = 0` mode is written back exactly. Use it when the state is
@@ -292,7 +293,10 @@ times the state after step `i + 1`, so the scale needs one more entry for the st
 nowhere below the floor does not change by a bit when another row is.
 
 **A row that fails** ends there and the others go on. `fail_kind` is 0 for a row that took all its steps, 1 where
-`M_s` was refused (where `rollout_imex` raises) or is not finite, 2 where a step gave a state that is not finite.
+`M_s` was refused (where `rollout_imex` raises) or is not finite, 2 where a step gave a state that is not finite or
+that has diverged: the sum of its modes' moduli is above `finfo.max ** 0.2` times that of the start state (5e7 in
+float32, 4e61 in float64). `rollout_imex` goes on from such a state; here its derivative could overflow and make the
+gradient of the parameters, which all rows share, NaN. No warning is given for a large `r`; it is in the log.
 `steps_ok` counts the steps before that. Its states up to there are kept, the later ones are zero and carry no
 gradient, and no infinite number of its last step enters the graph.
 

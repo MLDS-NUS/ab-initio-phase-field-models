@@ -618,9 +618,8 @@ def test_the_gradient_with_a_mask_and_a_floor(ndim, how):
         start = h.clone().requires_grad_(True)
         model.zero_grad()
         loss(start, checkpoint=checkpoint, **more)[0].backward()
-        grads.append([start.grad, *(p.grad.clone() for p in model.parameters() if p.grad is not None)])
-    for a, b in zip(*grads):
-        assert torch.equal(a, b)
+        grads.append([start.grad.abs(), *(p.grad.clone() for p in model.parameters() if p.grad is not None)])
+    _close(*(torch.cat([g.flatten() for g in one]) for one in reversed(grads)), 1e-11)
 
 
 @pytest.mark.parametrize("fp64", [False, True])

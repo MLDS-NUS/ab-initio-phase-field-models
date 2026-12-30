@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Iterator, List, Optional, Tuple
 
 import torch
-from torch.utils.checkpoint import checkpoint as _checkpoint
+from torch.autograd.function import once_differentiable
 
 from aipf.solve import hermitianize, project_state
 from aipf.solve.precision import working_dtypes
@@ -31,15 +31,21 @@ from .noise import in_matrix_batches, largest_eigenvalues, max_norm_mobility
 COMPLETED = 0
 #: its ``M_s`` was refused (where :func:`~aipf.rollout.imex.rollout_imex` raises) or is not finite,
 REFUSED_STABILISER = 1
-#: or a step gave a state that is not finite.
+#: or a step gave a state that is not finite, or that has diverged (:data:`GROWTH_EXPONENT`).
 NON_FINITE_STATE = 2
+
+#: A row has diverged when its state, the sum of its modes' moduli, is ``finfo.max ** GROWTH_EXPONENT`` times that of
+#: its start state: 5e7 in float32, 4e61 in float64. Such a step may be finite and its derivative not (a net's second
+#: derivative holds squares), and then even a zero gradient through it is NaN, in parameters that every row shares.
+GROWTH_EXPONENT = 0.2
 
 
 @dataclass(frozen=True)
 class StabiliserRecord:
-    """What the gradient treats as constant, for every step. ``M_s``: ``(n_steps, B, n, n)``, zero after a row's
-    end and NaN where it was refused. ``correction``: what ``stabiliser_hessian`` added to ``H``, ``(n_steps, B, n,
-    n)`` for ``"psd_local"`` and ``(n_steps, B, *half spectrum, n, n)`` for ``"psd_total"``; ``None`` without it."""
+    """What the gradient treats as constant, for every step. ``M_s``: ``(n_steps, B, n, n)``, NaN after a row's
+    end and where it was refused, so that a run on this record which goes further ends there as refused.
+    ``correction``: what ``stabiliser_hessian`` added to ``H``, ``(n_steps, B, n, n)`` for ``"psd_local"`` and
+    ``(n_steps, B, *half spectrum, n, n)`` for ``"psd_total"``; ``None`` without it."""
 
     M_s: torch.Tensor
     correction: Optional[torch.Tensor] = None
@@ -171,6 +177,24 @@ def _check_model(model, m_stab) -> None:
             f"two may be different functions; replace both, or neither")
 
 
+def _check_mu(model, rho_hat, ops, kBT) -> None:
+    """Refuse an ``f_local`` whose ``mu_pointwise_diff`` is another function than its ``mu_pointwise``, as in a
+    subclass that overrides one of them: compared on up to 64 cells of every row of the start state."""
+    B, n = int(rho_hat.shape[0]), int(rho_hat.shape[1])
+    with torch.no_grad():
+        rho = ops.irfft(rho_hat * math.prod(ops.grid)).flatten(2)
+        rho = rho[..., ::max(1, rho.shape[-1] // 64)][..., :64].transpose(1, 2)
+        kBT = kBT[:, None].expand(rho.shape[:2]).reshape(-1)
+        rho = rho.reshape(-1, n)
+        want, got = model.f_local.mu_pointwise(rho, kBT), model.f_local.mu_pointwise_diff(rho, kBT)
+        off = float((got - want).abs().max())
+        if off > math.sqrt(torch.finfo(want.dtype).eps) * float(want.abs().max()):
+            raise ValueError(
+                f"{type(model.f_local).__name__}: mu_pointwise_diff differs from mu_pointwise by {off:.2g} on the "
+                f"start state, so the rollout would be another model's; a subclass that overrides one of them must "
+                f"override both")
+
+
 # ---------------------------------------------------------------------------
 # M_s of several rows
 # ---------------------------------------------------------------------------
@@ -258,6 +282,33 @@ def _inverse_rows(A: torch.Tensor) -> torch.Tensor:
     return in_matrix_batches(inverse, A)
 
 
+class _Recomputed(torch.autograd.Function):
+    """``step(*args)`` without its graph: the backward pass takes the step again. ``tensors``: the ``count`` arguments
+    of ``step`` (a tensor or ``None``), then the parameters it reads. ``torch.utils.checkpoint`` would keep most of
+    the graph here, because the step differentiates the free energy inside and so reads its own saved tensors."""
+
+    @staticmethod
+    def forward(ctx, step, count: int, *tensors):
+        ctx.step, ctx.count = step, count
+        ctx.save_for_backward(*tensors)                 # and an error if one is changed in place before the backward
+        return step(*tensors[:count])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        needs, tensors = ctx.needs_input_grad[2:], ctx.saved_tensors
+        args = [t if t is None else t.detach().requires_grad_(need) for t, need in zip(tensors[:ctx.count], needs)]
+        with torch.enable_grad():
+            out = ctx.step(*args)
+        inputs = [t for t, need in zip((*args, *tensors[ctx.count:]), needs) if need]
+        grads = iter(torch.autograd.grad(out, inputs, grad, allow_unused=True))
+        return (None, None, *(next(grads) if need else None for need in needs))
+
+
+def _recomputed(step, args, parameters=()) -> torch.Tensor:
+    return _Recomputed.apply(step, len(args), *args, *parameters)
+
+
 class _Scheme:
     """What every step reads: the model, its operator set and the run's dtypes. The leading axis of every argument is
     the ``b`` rows that are still running."""
@@ -272,6 +323,7 @@ class _Scheme:
         self.eye = _identity(self.n, rho_hat0.device, real)
         self.cell = (1,) * ndim
         self.read_mu = False
+        self.parameters = [p for p in model.parameters() if p.requires_grad]
 
     @contextmanager
     def reading(self) -> Iterator[None]:
@@ -346,7 +398,11 @@ class _Scheme:
             k2, W_k = self.wavevectors(boxes)
             return self.advance(u, boxes, T, dt, *self.operators(M_s, W_k, Hb, C, k2, dt))
 
-    def floored(self, v, s, floor: float) -> torch.Tensor:
+    def size(self, u) -> torch.Tensor:
+        """``(b,)``: the sum of the moduli of each row's modes, at least half its largest density."""
+        return u.detach().abs().flatten(1).sum(-1)
+
+    def floored(self, v, s, floor: float, recompute: bool) -> torch.Tensor:
         """The states ``v`` with ``s v >= floor`` in every cell and ``k = 0`` as it was (:func:`project_state` with
         ``"floor"``). A row that is nowhere below the floor is returned untouched: ``project_state`` repeats its pass
         for a whole batch, which would change that row by round-off."""
@@ -357,7 +413,11 @@ class _Scheme:
         at = low.nonzero()[:, 0]
         if not len(at):
             return v
-        p = project_state(u.index_select(0, at), self.ops, floor, state_proj="floor")
+        u = u.index_select(0, at)
+        if recompute:
+            p = _recomputed(lambda x: project_state(x, self.ops, floor, state_proj="floor"), (u,))
+        else:
+            p = project_state(u, self.ops, floor, state_proj="floor")
         if s is not None:
             p = _divided(p, s.index_select(0, at))
             p[DC[self.ndim]] = v.index_select(0, at)[DC[self.ndim]]
@@ -440,10 +500,11 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
     ``stabiliser_hessian`` for every step, and ``frozen_stabiliser``, such a record, is used in their place: a finite
     difference then measures the derivative that the gradient takes, in which both are constant.
 
-    A row whose ``M_s`` is refused or whose state is not finite ends there; its states so far are kept and the other
-    rows go on (:class:`DiffRollout`). There is no noise, no ``clamp_rho`` and no external field. A model with a
-    ``stabilizer_mobility``, or whose ``f_local`` has no ``mu_pointwise_diff``, is refused, and so is one whose
-    forward pass does not read ``f_local.mu_pointwise``."""
+    A row whose ``M_s`` is refused, or whose state is not finite or has diverged (:data:`GROWTH_EXPONENT`), ends there;
+    its states so far are kept and the other rows go on (:class:`DiffRollout`). There is no noise, no ``clamp_rho`` and
+    no external field. A model with a ``stabilizer_mobility`` is refused, and so is one whose ``f_local`` has no
+    ``mu_pointwise_diff``, or one with other values than ``mu_pointwise``, or whose forward pass does not read
+    ``f_local.mu_pointwise``."""
     _check_model(model, m_stab)
     margin = _check_bound_margin(m_stab, bound_margin, None)
     refresh_every = _check_refresh_every(refresh_every)
@@ -472,10 +533,12 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
     frozen, frozen_C = _check_frozen(frozen_stabiliser, M_shape, C_shape, real, device)
     record = record_C = None
     if record_stabiliser:
-        record = torch.zeros(M_shape, dtype=real, device=device)
-        record_C = None if C_shape is None else torch.zeros(C_shape, dtype=real, device=device)
+        record = torch.full(M_shape, float("nan"), dtype=real, device=device)
+        record_C = None if C_shape is None else torch.full(C_shape, float("nan"), dtype=real, device=device)
 
     scheme = _Scheme(model, rho_hat0, ndim, real, cplx, stabiliser_hessian)
+    _check_mu(model, rho_hat0 if scale is None else scheme.per_row(scale[:, 0], 1) * rho_hat0, scheme.ops, kBT_all)
+    limit = torch.finfo(real).max ** GROWTH_EXPONENT * scheme.size(rho_hat0)
     steps_ok, fail_kind = list(last), [COMPLETED] * B
     rows, state = list(range(B)), rho_hat0          # the running rows, ascending, and their states
     saved = [rho_hat0]
@@ -545,8 +608,7 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                         stabiliser_log.extend(entries)
                         entries = []
                     if recompute:
-                        out = _checkpoint(scheme.whole_step, u, box, T_t, dt_t, M_s, Hb, C, use_reentrant=False,
-                                          preserve_rng_state=False)
+                        out = _recomputed(scheme.whole_step, (u, box, T_t, dt_t, M_s, Hb, C), scheme.parameters)
                     else:
                         if first or box_moved[i] or scale_moved[i] or new_M:
                             A_inv, MH = scheme.operators(M_s, W_k, Hb, C, k2, dt_t)
@@ -556,12 +618,13 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                             f"the forward pass of {type(model).__name__} does not read f_local.mu_pointwise, so "
                             f"mu_pointwise_diff cannot restore the dependence of mu on the state, and the gradient "
                             f"may be wrong")
-                    bad = [j for j, g in enumerate(torch.isfinite(out).flatten(1).all(-1).tolist()) if not g]
+                    within = scheme.size(out if s is None else out / s) <= limit[at]        # False for a NaN
+                    bad = [j for j, g in enumerate(within.tolist()) if not g]
                     kind = NON_FINITE_STATE
                 if not bad:
                     break
                 # The step is taken again without the failed rows: inside a shared graph, even a zero gradient
-                # through their infinite numbers would be NaN.
+                # through an infinite derivative would be NaN.
                 for j in bad:
                     steps_ok[rows[j]], fail_kind[rows[j]] = i, kind
                 keep = [j for j in range(len(rows)) if j not in bad]
@@ -575,10 +638,7 @@ def rollout_imex_diff(model, rho_hat0: torch.Tensor, boxes: torch.Tensor, T, dt,
                     out = _keep_only(out, keep_mask)
                 if floor > 0.0:
                     s = None if scale is None else scheme.per_row(scale[at, step], 1)
-                    if checkpoint and torch.is_grad_enabled():
-                        out = _checkpoint(scheme.floored, out, s, floor, use_reentrant=False, preserve_rng_state=False)
-                    else:
-                        out = scheme.floored(out, s, floor)
+                    out = scheme.floored(out, s, floor, recompute)
                 state = out
             if step % save_every == 0 or step == n_steps:
                 if len(rows) == B:
