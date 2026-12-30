@@ -67,10 +67,10 @@ atoms of species `a`, at the wavevectors `k = 2 pi n / L` of the box ([data.md](
    \left[ A + k^2 L + k^4 Q \right]^{-1} \ (\mathrm{order\ 2}), \qquad S_{cc}(0) = A^{-1} .
    $$
 
-   `A` is positive definite (all its eigenvalues are above zero). In order 1, `L` is positive semi-definite (its
-   eigenvalues are zero or above). In order 2, `L` and `Q` are symmetric and their eigenvalues may have either sign;
-   the fitted inverse must be positive definite at every shell of the fit. The fit is least squares in `S_cc`, not in
-   its inverse. The residual of a shell with `n_s` modes is
+   All matrices are symmetric. In order 1, `A` is positive definite (all its eigenvalues are above zero) and `L` is
+   positive semi-definite (its eigenvalues are zero or above). In order 2, the eigenvalues of `A`, `L` and `Q` may have
+   either sign, but the fitted inverse must be positive definite at every shell of the fit. The fit is least squares
+   in `S_cc`, not in its inverse. The residual of a shell with `n_s` modes is
 
    $$
    n_s\, R \left( S_{cc}(k) - S_{fit}(k) \right) R, \qquad R = S_{id}^{-1/2},
@@ -142,9 +142,13 @@ The last column is an example for liquid metals, not a default. Checks before yo
 - **The time between frames.** `lags` are in frames: the example values belong to a frame interval of 0.02 ps.
   All runs measured with one `AnchorProcedure` need the same frame interval.
 - **Shells below `structure_k_max`.** The fit needs at least three in order 1 and five in order 2, and should have
-  ten or more. In order 1 a noisy curve with about four shells can have two minima, and `gamma` then depends on where
-  the solver starts. In order 2 a noisy curve with five to seven shells can give an infinite `S_cc(0)` for a stable
-  mixture. A larger box has more shells.
+  ten or more. A noisy curve with few shells (about four in order 1, up to eight in order 2) can have two minima, and
+  `gamma` then depends on where the solver starts. In order 2 such a curve can also give an infinite `S_cc(0)` for a
+  stable mixture. A larger box has more shells.
+- **Three or more species: a composition change that hardly occurs.** Compare the eigenvalues of
+  `S_id^(-1/2) S_cc(k) S_id^(-1/2)` at one `k`. If the smallest is a hundred times below the largest or less, as strong
+  order between two of the species can make it, a noisy curve is easily overfitted and the smallest `gamma` of a run
+  can be far off, in both orders. More frames and more shells help.
 - **`min_lag` against the time between frames.** If it leaves fewer than three lags, `run_mobility` uses all lags
   and gives no message.
 
@@ -235,14 +239,18 @@ other keys.
   reason, and the column `n_failed_fits` counts it. If the fit of the average fails, `Scc0`, `Scc0_sigma`, `Scc0_L`,
   `Scc0_Q` and `gamma` of the row are `NaN`, `Scc0_converged` is false, and a warning names the row. If that state is
   mixed, the row still anchors `L_M` and `L_S`, but not `L_bulk`.
-- **An infinite `S_cc(0)`** (order 2) is not counted as a failed fit. If the average of the runs has one, `Scc0` and
+- **An infinite `S_cc(0)`** (order 2) is not counted as a failed fit. A run that has one is unstable, its value in
+  `StateAnchor.run_gamma` is 0, and there is no message. If the average of the runs has one, `Scc0` and
   `Scc0_sigma` of the row are `NaN`, `gamma` starts with 0, `Scc0_converged` is true, and a warning names the row. The
   row does not anchor `L_bulk`.
-- **A fit that is infinite between two shells** (order 2) is reported, not refused: the fitted inverse is positive at
-  the shells but not between them. A warning names the state and the runs. Look at `S_cc(k)`.
+- **A fit that is infinite between the shells** (order 2) is reported, not refused: the fitted inverse is positive
+  definite at the shells, but not everywhere between `k = 0` and the last shell. A warning names the state and the
+  runs. If it is the fit of the average, `Scc0_positive` is false, and a mixed row still anchors `L_bulk`. Look at its
+  `S_cc(k)`, and leave the row out if the fit is wrong.
 - **Impossible input** is refused, with the first bad entry in the message: mode labels that are not whole numbers
   (wavevectors, for example), a covariance that no amplitudes can have, a zero count for a species whose `S_ab(k)`
-  is not zero, and an `S_cc(k)` below `structure_k_max` with a negative eigenvalue.
+  is not zero, and an `S_cc(k)` below `structure_k_max` with a negative eigenvalue. In order 2, a curve that is
+  singular to round-off at a shell is a failed fit.
 - **A mobility with a negative eigenvalue** is reported, not refused. If the average over the runs has one on the
   species present, a warning gives the temperature and the eigenvalue, and the row keeps the matrix.
 - **Runs with different shells.** The average uses the leading shells that all runs have. It is refused if a
@@ -278,6 +286,7 @@ other keys.
 | structure | `Scc0_Q` | as `Scc0` | length^4 | the fitted `Q`; zero in order 1 |
 | structure | `gamma` | `(rows, n-1)` | - | `gamma` of the average, ascending |
 | structure | `Scc0_n_shells`, `Scc0_converged` | `(rows,)` | - | the shells fitted, and whether the fit succeeded |
+| structure | `Scc0_positive` | `(rows,)` bool | - | false if the fit failed, or is infinite somewhere |
 
 States of every class have a row. Unused places are `NaN`: the shell columns beyond the last shell of a row, and
 `Scc0`, `Scc0_sigma`, `Scc0_L`, `Scc0_Q` and `gamma` beyond the species present. Take care with two columns:
