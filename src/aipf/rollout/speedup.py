@@ -39,7 +39,7 @@ dimensions (``depth``). What changes is only how a step is executed:
   row), ``bound_block_factor`` and ``keep_modes`` are ``rollout_imex``'s. The correction of ``H`` belongs to the setup
   (and to a refresh that rebuilds ``H``); the ratios of the masks are found at every refresh, by the solver of
   ``bound_eig``. With ``on_failure="stop_row"`` a row that fails one of the checks above, or whose state after a step is
-  not finite, stops alone: a mask on the device keeps its state from before that step, its frames are NaN from there
+  not finite, stops alone: a mask on the device takes it out of the later steps, its frames are NaN from there
   on, and ``info["failures"]`` has the step, the kind and the message. The checks add no host sync to the step.
 * **The per-cell matrix products.** The fused path's flux ``M grad(mu)`` and noise field ``amp L w``
   (``L L^T = M + 1e-12 I``) run by :mod:`aipf.rollout.cell_matrix`: on CUDA its generated kernels (one thread per
@@ -325,6 +325,10 @@ _STOP_CHECKS = ("refused", "state_nonfinite")
 #: value that is off.
 ONE_GPU_OPTIONS = {"stabiliser_hessian": None, "bound_present": None, "bound_block_factor": False, "keep_modes": None,
                    "on_failure": "raise"}
+
+
+#: The entries of :attr:`SpeedUpSPDE.info` with one value per row (``None``: the option is off).
+ROW_INFO = ("n_clipped", "min_eig", "r_present_max", "r_block_max", "failures")
 
 
 def one_gpu_options_given(knobs: dict) -> List[str]:
@@ -1628,7 +1632,7 @@ class SpeedUpSPDE:
 
     def _projected(self, h: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
         """The state after the projection took ``h`` to ``new``. With ``on_failure="stop_row"`` a row whose ``new`` is
-        not finite (the density of a finite ``h`` can overflow) stops and keeps ``h``."""
+        not finite (the density of a finite ``h`` can overflow) stops and keeps ``h``, not the state before the step."""
         if not self.stops:
             return new
         bad = ~torch.isfinite(new).flatten(1).all(-1)
@@ -1853,11 +1857,11 @@ class SpeedUpSPDE:
                     raise
                 self._stop_on_host(b, "refused", step + 1, str(exc))
                 continue
-            except torch.linalg.LinAlgError as exc:            # m_stab="max" solves for a non-finite mobility too
-                if not self.stops or self.source != "max" or bool(torch.isfinite(
-                        model.mobility(row["ops"].irfft(h * self.N), row["T_t"])).all()):
+            except torch.linalg.LinAlgError as exc:            # on the CPU, a solve handed a non-finite matrix raises
+                if not self.stops or self._solvable(row, h):
                     raise
-                self._stop_on_host(b, "refused", step + 1, f"m_stab='max': the mobility is non-finite ({exc})")
+                self._stop_on_host(b, "refused", step + 1, f"M_s from {self.source!r}: the mobility, or its ratio to "
+                                                           f"M(rho_bar), is non-finite ({exc})")
                 continue
             try:
                 A_inv, MH, A_pred_inv, MH_pred = _imex._operators(
@@ -1881,6 +1885,18 @@ class SpeedUpSPDE:
             if self.frac is not None:
                 self.A_pred_inv[b:b + 1].copy_(A_pred_inv)
                 self.MH_pred[b:b + 1].copy_(MH_pred)
+
+    def _solvable(self, row: dict, h) -> bool:
+        """Whether the matrices that a freeze of ``M_s`` from the row's state ``h`` takes eigenvalues of are finite: the
+        cells' mobility, for ``"bound"`` whitened with ``M(rho_bar)``."""
+        n, ndim = self.n, self.ndim
+        cells = self.model.mobility(row["ops"].irfft(h * self.N), row["T_t"]).permute(*MATRIX_LAST[ndim])
+        if self.source == _imex.BOUND:
+            M_bar = _imex._mean_mobility(self.model, row["rho_bar"], row["T_t"], n, ndim)
+            _, lam, V = _imex._floored_eigh(M_bar)
+            W = (V * lam.rsqrt()) @ V.T
+            cells = W @ cells.to(torch.float64) @ W
+        return bool(torch.isfinite(cells).all())
 
     def _draw(self):
         ws = [torch.randn((1, self.n, self.ndim, *self.grid), generator=g, device=self.device,
@@ -2311,6 +2327,8 @@ class SpeedUpSPDE:
             out = self._run(rho_hat0, boxes, T, dt, n_steps, save_every=save_every, generators=generators)
         self.info["tf32_caller"] = caller
         self.info.setdefault("precision", self.precision)
+        for key in ROW_INFO:                                               # None: a box in slabs takes no such option
+            self.info.setdefault(key, None)
         self.info.setdefault("dtype", "fp64" if rho_hat0.dtype in (torch.complex128, torch.float64) else "fp32")
         return out
 
@@ -2433,11 +2451,14 @@ class SpeedUpSPDE:
             self.info["projection_steps"] = proj_steps
             self.info.update(self._row_info())
             if self.source == _imex.BOUND and refresh is not None:
-                r_max = float((self.r_used_max.masked_fill(self.stopped, 0.0) if self.stops else self.r_used_max).max())
+                r_rows = self.r_used_max.masked_fill(self.stopped, 0.0) if self.stops else self.r_used_max
+                r_max, absent = float(r_rows.max()), False
+                if self._present is not None:
+                    absent = not bool(self._all_present[torch.argmax(r_rows)])
                 if r_max > _imex._BOUND_WARN_R:
                     _LOG.warning("m_stab='bound': r reached %r; M_s is that multiple of M(rho_bar)%s, so the "
                                  "frozen operator damps strongly along its weak directions", r_max,
-                                 "" if self._present is None else " for an absent species")
+                                 " for an absent species" if absent else "")
             del graphs
         out = torch.stack(traj)                                               # (S, B, n, ...)
         return out

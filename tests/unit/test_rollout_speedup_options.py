@@ -14,11 +14,10 @@ import pytest
 import torch
 
 from aipf.rollout import imex, speedup
-from aipf.rollout._multigpu.launch import slab_options
 from aipf.rollout.imex import rollout_imex
 from aipf.rollout.speedup import SpeedUpSPDE, rollout_speedup
 from test_rollout_imex_diff import CUDA
-from test_rollout_speedup import GRID2, _err, _one_thread, _shared_hessian  # noqa: F401  (two autouse fixtures)
+from test_rollout_speedup import GRID2, _err, _hhe, _one_thread, _shared_hessian  # noqa: F401  (two autouse fixtures)
 from toy_gradient_mobility_model import GradientMobilityToy, initial_state
 
 #: largest error (:func:`_err`) of a correct row; the smallest effect an option has here is above 1e-3
@@ -347,11 +346,32 @@ def test_a_stopped_row_is_admissible_and_out_of_the_warning(monkeypatch, caplog)
 
 def test_what_is_no_result_of_a_row_raises_in_both_modes(monkeypatch):
     model, h = _model(), _batch()
+    solve = speedup.largest_eigenvalue
     for mode in ("raise", "stop_row"):
-        with monkeypatch.context() as m:
-            m.setattr(speedup, "_JACOBI_RES_TOL", -1.0)                   # no solve counts as converged
-            with pytest.raises(RuntimeError, match="off-diagonal"):
-                rollout_speedup(model, h, *RUN, bound_eig="batched", on_failure=mode, **KW)
+        for bad in (1, 2, 3):                                             # r, the present species' ratio, the factor
+            calls = []
+
+            def unconverged(C, method):
+                calls.append(1)
+                lam, res = solve(C, method)
+                return lam, res + float(len(calls) == bad)
+
+            with monkeypatch.context() as m:
+                m.setattr(speedup, "largest_eigenvalue", unconverged)
+                with pytest.raises(RuntimeError, match=r"off-diagonal.*step 2\]"):
+                    rollout_speedup(model, h, *RUN, bound_eig="batched", on_failure=mode, **KW, **_options("factor"))
+        with monkeypatch.context() as m:                                  # a finite mobility and no eigenvalues
+            fails = iter([False] * 4 + [True] * 9)
+            real = imex.max_norm_mobility
+
+            def stuck(*args):
+                if next(fails):
+                    raise torch.linalg.LinAlgError("failed to converge")
+                return real(*args)
+
+            m.setattr(imex, "max_norm_mobility", stuck)
+            with pytest.raises(torch.linalg.LinAlgError, match="converge"):
+                rollout_speedup(model, h, *RUN, on_failure=mode, **{**KW, "m_stab": "max", "bound_margin": None})
         with monkeypatch.context() as m:
             _shift_mean(m, 1e-3, row=1)
             with pytest.raises(NotImplementedError, match=r"k = 0 mode moved.*row 1, step 2"):
@@ -366,33 +386,126 @@ def test_what_is_no_result_of_a_row_raises_in_both_modes(monkeypatch):
                 rollout_speedup(model, h, *RUN, on_failure=mode, **KW)
 
 
-def test_a_refused_hook_and_a_singular_operator_stop_their_row(monkeypatch):
-    model, h = _model(), _batch()
-    calls = [0]
+UNIT = torch.eye(6, dtype=torch.float64)
+HOOKS = {"eigenvalue": -UNIT, "non-finite": float("nan") * UNIT, "non-symmetric": UNIT + torch.ones(6, 6).triu(1)}
+NO_SOURCE = {k: v for k, v in KW.items() if k not in ("m_stab", "bound_margin")}
+
+
+@pytest.mark.parametrize("what", list(HOOKS))
+def test_a_refused_hook_stops_its_row(what, monkeypatch):
+    model, h, calls, info = _model(), _batch(), [], {}
 
     def hook(rho, T):
-        calls[0] += 1
-        return (-1.0 if calls[0] == 3 + 1 + 1 else 1.0) * torch.eye(6, dtype=rho.dtype)     # row 1's first refresh
+        calls.append(1)
+        return HOOKS[what] if len(calls) == 3 + 1 + 1 else torch.eye(6, dtype=rho.dtype)      # row 1's first refresh
 
-    model.stabilizer_mobility = hook
-    kw = {k: v for k, v in KW.items() if k not in ("m_stab", "bound_margin")}
-    info = {}
-    out = rollout_speedup(model, h, *RUN, on_failure="stop_row", info=info, **kw)
-    assert info["failures"][1]["kind"] == "refused" and info["failures"][1]["step"] == 2
-    assert "eigenvalue" in info["failures"][1]["message"] and info["failures"][::2] == [None, None]
+    monkeypatch.setattr(model, "stabilizer_mobility", hook, raising=False)
+    out = rollout_speedup(model, h, *RUN, on_failure="stop_row", info=info, **NO_SOURCE)
+    assert (info["failures"][1]["kind"], info["failures"][1]["step"]) == ("refused", 2)
+    assert what in info["failures"][1]["message"] and info["failures"][::2] == [None, None]
     assert bool(torch.isfinite(out[:, [0, 2]].abs()).all())
-    del model.stabilizer_mobility
-    operators, count = imex._operators, [0]
+    assert len(calls) == 3 * STEPS - (STEPS - 2)                                          # a stopped row is skipped
+
+
+@pytest.mark.parametrize("source", ["hook", "bound"])
+def test_a_solve_on_the_host_that_meets_a_non_finite_matrix_stops_its_row(source, monkeypatch):
+    """On the CPU ``eigvalsh`` raises for such a matrix: in a hook that takes eigenvalues of the cells, and in the exact
+    bound where finite cells overflow against ``M(rho_bar)``."""
+    model, h, info = _model(), _batch(), {}
+    kw = {**KW, **_options("modes"), "bound_eig": "exact"}
+    if source == "hook":
+        kw = {**NO_SOURCE, **_options("modes")}
+        monkeypatch.setattr(model, "stabilizer_mobility",
+                            lambda rho, T: imex.max_norm_mobility(model, rho, T, 2), raising=False)
+    healthy = rollout_speedup(model, h, *RUN, **kw)
+    _limit(monkeypatch, model, healthy, value=float("nan") if source == "hook" else 1e308)
+    got = rollout_speedup(model, h, *RUN, on_failure="stop_row", info=info, **kw)
+    assert (info["failures"][1]["kind"], info["failures"][1]["step"]) == ("refused", FAIL)
+    assert "non-finite" in info["failures"][1]["message"]
+    assert torch.equal(got[:, [0, 2]], healthy[:, [0, 2]])
+
+
+def test_a_singular_operator_stops_its_row(monkeypatch):
+    model, h, info = _model(), _batch(), {}
+    operators, calls = imex._operators, []
 
     def singular(*args):
-        count[0] += 1
-        if count[0] == 3 + 1 + 1:
+        calls.append(1)
+        if len(calls) == 3 + 1 + 1:
             raise torch.linalg.LinAlgError("singular")
         return operators(*args)
 
     monkeypatch.setattr(imex, "_operators", singular)
     rollout_speedup(model, h, *RUN, on_failure="stop_row", bound_eig="exact", info=info, **KW)
     assert (info["failures"][1]["kind"], info["failures"][1]["step"]) == ("inv_singular", 2)
+
+
+def test_a_refused_row_fails_no_later_check_of_that_step(monkeypatch):
+    """With noise the Cholesky factor of a NaN mobility fails too on the CPU, and comes first in the checks' order."""
+    model, h, info = _model(), _batch(), {}
+    noise = {"kBT_noise": 0.5, "noise_scale": 0.02, "noise_mode": "none", "sigma_noise": None, "noise_eval": "ito",
+             "predictor_floor": 1e-4}
+    kw = {**KW, "bound_eig": "exact", "noise": noise}
+
+    def run(**more):
+        gens = [torch.Generator().manual_seed(s) for s in range(3)]
+        return rollout_speedup(model, h, *RUN, generator=gens, **kw, **more)
+
+    healthy = run()
+    _limit(monkeypatch, model, healthy)
+    run(on_failure="stop_row", info=info)
+    assert (info["failures"][1]["kind"], info["failures"][1]["step"]) == ("refused", FAIL)
+
+
+def _lose(monkeypatch, row, at):
+    """The state of ``row`` is NaN after step ``at``."""
+    step = SpeedUpSPDE._step
+
+    def lost(self, refresh):
+        out = step(self, refresh).clone()
+        out[row] = torch.where(self.step_t == at, float("nan"), out[row])
+        return out
+
+    monkeypatch.setattr(SpeedUpSPDE, "_step", lost)
+
+
+def test_an_engine_that_runs_again_remembers_no_failure(monkeypatch):
+    model, h = _model(), _batch()
+    eng = SpeedUpSPDE(model, on_failure="stop_row", bound_eig="exact", **KW, **_options("modes"))
+    first = eng.run(h, *RUN)
+    with monkeypatch.context() as m:
+        _limit(m, model, first)
+        eng.run(h, *RUN)
+        assert eng.info["failures"][1]["kind"] == "refused"
+    assert torch.equal(eng.run(h, *RUN), first) and eng.info["failures"] == [None] * 3
+    _lose(monkeypatch, 1, 3)
+    eng.run(h, *RUN)
+    assert eng.info["failures"][1]["message"] == "the state after the step is non-finite [SpeedUpSPDE: row 1, step 3]"
+
+
+def test_the_ratios_of_a_stopped_row_are_those_of_its_own_freezes(monkeypatch):
+    """Row 1 stops at step 6 and keeps the state after step 5; the refresh before step 7 is not one of its freezes."""
+    model, h, info, logs = _model(), _batch(), {}, {}
+    kw = {**KW, **_options("factor")}
+    for every in (1, 3):
+        logs[every] = []
+        rollout_imex(model, h[1:2], BOX, 0.5, 0.03, 6, stabiliser_log=logs[every], **{**kw, "refresh_every": every})
+    own = max(e["r_present"] for e in logs[3])
+    later = logs[1][5]["r_present"]                                                       # of the state after step 5
+    assert [e["step"] for e in logs[3]] == [0, 3] and later > own + 1e-3
+    _lose(monkeypatch, 1, 6)
+    rollout_speedup(model, h, *RUN, on_failure="stop_row", info=info, bound_eig="batched", **{**kw, "refresh_every": 3})
+    assert info["failures"][1]["step"] == 6 and info["r_present_max"][1] == pytest.approx(own, rel=1e-9)
+
+
+def test_the_warning_names_an_absent_species_only_where_there_is_one(monkeypatch, caplog):
+    monkeypatch.setattr(imex, "_BOUND_WARN_R", 0.0)
+    for present, said in [(_present(), True), (torch.ones(6, dtype=torch.bool), False), (None, False)]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="aipf.rollout.speedup"):
+            rollout_speedup(_model(), _row(1), BOX, 0.5, 0.01, 2, bound_present=present, **KW)
+        text = [r.getMessage() for r in caplog.records if "r reached" in r.getMessage()]
+        assert len(text) == 1 and ("absent species" in text[0]) is said
 
 
 # ---------------------------------------------------------------------------
@@ -402,8 +515,10 @@ def test_a_refused_hook_and_a_singular_operator_stop_their_row(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("fp64", [False, True])
 @pytest.mark.parametrize("rhs", ["model", "fused"])
-def test_cuda_the_step_with_every_option_waits_for_nothing_and_is_captured(rhs, fp64, monkeypatch):
-    """``graph=True`` runs one step of each kind in torch's sync debug mode "error" before it captures them."""
+@pytest.mark.parametrize("step", [2, FAIL])
+def test_cuda_the_step_with_every_option_waits_for_nothing_and_is_captured(step, rhs, fp64, monkeypatch):
+    """``graph=True`` runs one step of each kind in torch's sync debug mode "error" before it captures them. A row that
+    fails at step 2 fails in the steps before the capture too, which must leave no trace."""
     model, h = _model(fp64, "cuda"), _batch(fp64, "cuda")
     kw = {**KW, **_options("all"), "rhs": rhs, "bound_eig": "batched", "on_failure": "stop_row"}
     seen, guard = [], speedup._host_syncs_raise
@@ -411,12 +526,13 @@ def test_cuda_the_step_with_every_option_waits_for_nothing_and_is_captured(rhs, 
     runs = {}
     healthy = rollout_speedup(model, h, *RUN, graph=True, **kw)
     assert len(seen) == 2
-    _limit(monkeypatch, model, healthy)
+    _limit(monkeypatch, model, healthy, step)
     for graph in (True, False):
         info = {}
         runs[graph] = rollout_speedup(model, h, *RUN, graph=graph, info=info, **kw), info["failures"], \
             info["r_present_max"]
         assert info["graph"] is graph and info["failures"][1]["kind"] == "cells_nonfinite"
+        assert info["failures"][1]["step"] == step and bool(torch.isfinite(runs[graph][0][:step].abs()).all())
     assert torch.equal(torch.view_as_real(runs[True][0]).nan_to_num(9.0),
                        torch.view_as_real(runs[False][0]).nan_to_num(9.0))
     assert runs[True][1:] == runs[False][1:]
@@ -466,9 +582,17 @@ def test_a_kernel_with_a_negative_eigenvalue_needs_psd_total():
     rollout_speedup(model, _row(0), BOX, 0.5, 1e-4, 1, stabiliser_hessian="psd_total", **kw)
 
 
-@pytest.mark.parametrize("name, value", [("stabiliser_hessian", "psd_total"), ("bound_present", _present()),
-                                         ("keep_modes", _keep()), ("on_failure", "stop_row")])
-def test_a_chunked_box_refuses_the_options(name, value):
-    eng = SpeedUpSPDE(_model(), cell_chunk=24, rhs="fused", **{**KW, name: value})
-    with pytest.raises(NotImplementedError, match=name):
-        slab_options(eng._knobs)
+@pytest.mark.parametrize("name, value", [("stabiliser_hessian", "psd_total"),
+                                         ("bound_present", torch.tensor([True, False])),
+                                         ("keep_modes", torch.ones(6, 6, 4, dtype=torch.bool)),
+                                         ("on_failure", "stop_row"), (None, None)])
+def test_a_chunked_box_refuses_the_options_and_has_none_in_its_info(name, value):
+    model, rows, box, T, kw, _ = _hhe()
+    kw = {**kw, "noise": None, "m_stab": "bound", "cell_chunk": 72}
+    info = {}
+    if name is None:
+        rollout_speedup(model, rows[0], box, T, 1e-3, 1, info=info, **kw)
+        assert info["cell_chunk"] == 72 and all(info[key] is None for key in speedup.ROW_INFO)
+        return
+    with pytest.raises(NotImplementedError, match=f"^{name}: not for a box split"):
+        rollout_speedup(model, rows[0], box, T, 1e-3, 1, **{**kw, name: value})

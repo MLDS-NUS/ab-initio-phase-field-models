@@ -528,10 +528,12 @@ failure, on the last step too. `kind` is
 | `inv_singular` | the inverse of the frozen operator |
 | `chol`, `chol_pred` | the Cholesky factor of the noise, at the state or at the predicted state |
 
-`step` is the step that could not be done, counted from 1, so the last good state is that of `step - 1`. A stopped row
-still takes its share of the time. Three failures are not the result of one row and raise in both modes: a refusal at
-the setup, an eigenvalue solve that did not converge, and with `"batched"` a finite `k = 0` mode that moved
-(`"exact"` rebuilds `H` there).
+The same failure can have another `kind` with another `bound_eig` or on another device: on CUDA a NaN mobility passes
+the eigenvalue solve of `"max"` and the Cholesky factor, and is met in the state, at the same step. `step` is the step
+that could not be done, counted from 1, so the last good state is that of `step - 1`. A stopped row still takes its
+share of the time. Three failures are not the result of one row and raise in both modes: a refusal at the setup, an
+eigenvalue solve that did not converge, and with `"batched"` a finite `k = 0` mode that moved (`"exact"` rebuilds `H`
+there).
 
 These options and `on_failure="stop_row"` run on one GPU with the box whole: with `n_gpus > 1` or a chunked box they are
 refused.
@@ -605,7 +607,8 @@ fluctuations.
 
 | comparison | agreement | why |
 |---|---|---|
-| one box, `rhs="model"`, `state_proj="floor"`, against `rollout_imex`: with and without `v_ext` and `kbt_field`, every `noise_eval` and `m_stab`, the stabiliser's options and `keep_modes`, refreshed or not, float32 and float64, CPU and CUDA (with the graph) | bit for bit | the same kernels in the same order |
+| one box, `rhs="model"`, `state_proj="floor"`, against `rollout_imex`: with and without `v_ext` and `kbt_field`, every `noise_eval` and `m_stab`, the stabiliser's options and `keep_modes`, refreshed or not, float32 and float64, CPU and CUDA (with the graph), except the next line | bit for bit | the same kernels in the same order |
+| the same with `m_stab="bound"` refreshed by `bound_eig="batched"` (the default) on CUDA | round-off (in float32 often no bit, as `M_s` is rounded to it) | the eigenvalues come from another solver than `rollout_imex`'s; `bound_eig="exact"` keeps the bits |
 | the same with `state_proj="domain"` | round-off | the engine projects every cell (a graph cannot skip cells), `rollout_imex` only the cells outside the domain, and for two species the distances to its edges then round differently |
 | `rhs="fused"`, with either `cell_fn`, against `rollout_imex` | round-off | the drift's sums run in another order (in the kernel, in registers per cell) |
 | the other rows of a batch in which one row stops (`on_failure="stop_row"`) against the batch in which it does not fail | bit for bit | no operation mixes rows |
