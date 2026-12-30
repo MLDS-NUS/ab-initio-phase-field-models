@@ -63,6 +63,11 @@ def _run(counts, gamma: float, *, n_shells: int = 8, volume: float = 1000.0,
     return ShellStructureFactor(k=k, S=S, n_modes=_N_MODES[:n_shells], volume=volume)
 
 
+#: A curve whose inverse is ``0.2 (n^2 - 7 n + 12.05)`` at ``k^2 = 0.04 n`` for the atom numbers (300, 200): positive
+#: at every shell, that is at every whole n, and negative at n = 3.5.
+_CROSSING = dict(gamma=0.24 * 0.2 * 12.05, stiffness=-1.4 / 0.048, quartic=0.2 / 0.00192)
+
+
 def _mobility(counts, seed: int = 0) -> np.ndarray:
     """A symmetric positive mobility, zero on an absent species."""
     root = np.random.default_rng(seed).normal(size=(len(counts), len(counts) + 1))
@@ -424,6 +429,7 @@ def test_a_failed_pooled_fit_keeps_the_row_and_says_so(monkeypatch, caplog, tmp_
     for name in ("Scc0", "Scc0_sigma", "Scc0_L", "Scc0_Q", "gamma"):
         assert np.isfinite(s_table[name][0]).all() and np.isnan(s_table[name][1]).all()
     np.testing.assert_array_equal(s_table["Scc0_converged"], [True, False])
+    np.testing.assert_array_equal(s_table["Scc0_positive"], [True, False])
     np.testing.assert_array_equal(s_table["Scc0_n_shells"], [good.fit.n_shells, 0])
     np.testing.assert_array_equal(s_table["anchor_eligible"], [True, True])
 
@@ -476,20 +482,32 @@ def test_a_mixed_state_whose_mean_has_an_infinite_limit_does_not_anchor_the_bulk
         "anchor_M": 2, "anchor_S": 2, "anchor_bulk": 1, "anchor_P": 1}
 
 
-def test_a_fit_that_crosses_infinity_between_the_shells_is_reported(caplog):
-    # The inverse is 0.2 (n^2 - 7 n + 12.05) at k^2 = 0.04 n: positive at every whole n and negative at n = 3.5.
-    counts, crossing = (300, 200), dict(stiffness=-1.4 / 0.048, quartic=0.2 / 0.00192)
-    gamma = 0.24 * 0.2 * 12.05
+@pytest.mark.parametrize("run, mean, named", [
+    ("crossing", "good", "in the fit of run 0:"),
+    ("good", "crossing", "in the fit of the mean of the runs:"),
+    ("crossing", "crossing", "in the fit of run 0, the mean of the runs:"),
+    ("crossing", "infinite", "in the fit of run 0:"),
+    ("infinite", "infinite", None),
+    ("good", "good", None),
+])
+def test_a_fit_that_crosses_infinity_between_the_shells_is_reported(monkeypatch, caplog, run, mean, named):
+    counts = (300, 200)
+    curves = {name: concentration_structure_factor(sf, counts)[0] for name, sf in (
+        ("good", _run(counts, 0.4)), ("infinite", _run(counts, -0.05)), ("crossing", _run(counts, **_CROSSING)))}
+    pieces = iter((run, mean))                                             # the run is fitted first, then the mean
+    monkeypatch.setattr(structure_factor, "fit_concentration_zero", lambda k, S_cc, n_modes, **settings: (
+        fit_concentration_zero(k, curves[next(pieces)], n_modes, **settings)))
     with caplog.at_level(logging.WARNING):
-        state = _state(counts, (gamma,), temperature=1350.0, procedure=_procedure(structure_order=2), **crossing)
-    message, = [record.getMessage() for record in caplog.records]
-    assert "not positive definite between the shells" in message and "1350" in message
-    assert "[0] and in the fit of their mean" in message
-    assert state.fit.converged and not state.fit.positive and state.fit.gamma[0] == pytest.approx(gamma, rel=1e-5)
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        assert _state(counts, (0.4,), procedure=_procedure(structure_order=2)).fit.positive
-    assert caplog.records == []
+        state = _state(counts, (0.4,), temperature=1350.0, procedure=_procedure(structure_order=2))
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == (named is not None)
+    if named:
+        assert "not positive definite between the shells at T=1350 " in messages[0] and named in messages[0]
+    assert state.fit.converged and state.fit.positive == (mean == "good")
+    if mean == "crossing":
+        assert state.fit.gamma[0] == pytest.approx(_CROSSING["gamma"], rel=1e-5)
+    _, s_table = anchor_tables([state], ("A", "B"))
+    np.testing.assert_array_equal(s_table["Scc0_positive"], [mean == "good"])
 
 
 @pytest.mark.parametrize("n, x_channel", [(2, 0), (2, 1), (3, None), (4, None)])
@@ -512,7 +530,7 @@ def test_the_columns_name_what_the_tables_hold(n, x_channel):
               *(f"{kind}_{name}" for kind in ("x", "rho") for name in species)}
     assert set(m_table) == shared | {"single_phase", "M_k0"}
     assert set(s_table) == shared | {"anchor_eligible", "k_shells", "S_k", "n_modes", "Scc0", "Scc0_sigma", "Scc0_L",
-                                     "Scc0_Q", "gamma", "Scc0_n_shells", "Scc0_converged"}
+                                     "Scc0_Q", "gamma", "Scc0_n_shells", "Scc0_converged", "Scc0_positive"}
     block = (2,) if n == 2 else (2, n - 1, n - 1)
     assert m_table["M_k0"].shape == (2, n, n) and s_table["S_k"].shape == (2, 8, n, n)
     assert s_table["Scc0"].shape == s_table["Scc0_sigma"].shape == s_table["Scc0_L"].shape == block

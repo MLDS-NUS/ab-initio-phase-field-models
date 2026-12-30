@@ -17,10 +17,11 @@ from ``k = 0``. The fit then ends at ``L = 0`` with a flat average: S_cc(0) is t
 fails. So L at zero together with a rising curve means that S_cc(0) is not measured. L at zero alone does not: an
 ideal mixture has a flat curve, and about half of its noisy fits end there. Look at S_cc(k) of a new system first.
 
-Order 2 has A positive definite and L and Q symmetric with either sign, so its curve can also rise from ``k = 0``, and
-L at zero says nothing about the fit. Its misfit is never above that of order 1. Two things are new. The best A may
-not be positive definite: S_cc(0) is then infinite, ``gamma_1 = 0``, and the fit is a result, not a failure. And the
-fitted inverse is held positive definite at the shells only: a warning says if it is not between them.
+Order 2 has L and Q symmetric with either sign, so its curve can also rise from ``k = 0``, and L at zero says nothing
+about the fit. Its misfit is never above that of order 1. The fitted inverse is held positive definite at the shells,
+and A is left free. If the best A has an eigenvalue at or below zero, S_cc(0) is infinite and ``gamma_1 = 0``: a
+result, not a failed fit. A warning says if the fitted inverse is not positive definite between ``k = 0`` and the
+last shell.
 
 A run is mixed if ``gamma_1 >= mixed_min``, unstable if ``gamma_1 <= unstable_max``, else unsure. A state is
 mixed (unstable) if at least the fraction ``agreement`` of its runs is and none is the opposite, else unsure.
@@ -66,6 +67,10 @@ _MAX_EVALUATIONS = 20000
 
 #: The orders of the fitted form (module docstring), each with the number of shells it needs at least.
 _FEWEST_SHELLS = {1: 3, 2: 5}
+
+#: A shell whose smallest eigenvalue is below this fraction of its largest is singular to round-off. Its inverse, from
+#: which order 2 starts, is then noise.
+_SINGULAR_RTOL = 1e-14
 
 #: Wavenumbers at which the fitted ``S_cc(k)^-1`` is tested for being positive definite between the shells.
 _POSITIVE_GRID = 400
@@ -302,8 +307,8 @@ class ConcentrationFit:
     array is NaN. Or, in order 2 only, it converged on an A that is not positive definite, so ``S_cc(0)`` is infinite:
     ``S_cc0`` and ``sigma`` are NaN, and ``gamma`` has zeros for the eigenvalues that are not positive.
 
-    ``positive`` is whether the fitted ``S_cc(k)^-1`` is positive definite from ``k = 0`` to the last shell fitted.
-    If not, the fitted ``S_cc(k)`` passes through infinity between two shells.
+    ``positive`` is whether the fitted ``S_cc(k)^-1`` is positive definite from ``k = 0`` to the last shell fitted,
+    tested on a fine grid of wavenumbers. If not, the fitted ``S_cc(k)`` passes through infinity on the way.
 
     ``sigma`` is the standard error of each element of ``S_cc0`` that a weighted least-squares fit reports. It
     assumes that the noise of a shell goes as ``1 / n_s``, with one factor for all shells taken from the misfit.
@@ -485,9 +490,12 @@ class _FreeLeastSquares(_LeastSquares):
 
     def model(self, parameters) -> np.ndarray:
         inverse = np.einsum("gs,gab->sab", self.powers, self.matrices(parameters))
-        if not np.all(np.isfinite(inverse)) or not np.linalg.eigvalsh(inverse)[:, 0].min() > 0.0:
-            return np.full_like(self.W, np.inf)  # the solver shortens a step that is not finite
-        return np.linalg.inv(inverse)
+        try:
+            if np.all(np.isfinite(inverse)) and np.linalg.eigvalsh(inverse)[:, 0].min() > 0.0:
+                return np.linalg.inv(inverse)
+        except np.linalg.LinAlgError:
+            pass
+        return np.full_like(self.W, np.inf)  # the solver shortens a step that is not finite
 
     def starts(self) -> list[np.ndarray]:
         """The solution of order 1 with ``Q = 0``, which bounds the misfit by that of order 1, and ``W^-1`` as a
@@ -576,7 +584,13 @@ def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max, order) -> Concentr
                       f"order {order} needs")
     root = (vectors * np.sqrt(values)) @ vectors.T
     whiten = (vectors / np.sqrt(values)) @ vectors.T
-    problem = _FactoredLeastSquares(k, whiten @ S @ whiten, number)
+    whitened = whiten @ S @ whiten
+    if order == 2:
+        spectrum = np.linalg.eigvalsh(whitened)
+        singular = ~(spectrum[:, 0] > _SINGULAR_RTOL * spectrum[:, -1])
+        if singular.any():
+            return failed(f"no start could be built: S_cc is singular at k={k[np.argmax(singular)]:.6g}")
+    problem = _FactoredLeastSquares(k, whitened, number)
     solution = problem.solve()
     if order == 2:
         problem = _FreeLeastSquares(k, problem.W, number, None if solution is None else problem.matrices(solution.x))
@@ -600,7 +614,7 @@ def fit_concentration_zero(k, S_cc, n_modes, *, ideal, k_max, order) -> Concentr
     if order == 1 and not gamma[0] > 0.0:
         return failed("A is singular at the minimum: S_cc(0) is infinite")
     if order == 2:
-        edge = m * np.finfo(np.float64).eps * np.abs(gamma).max()
+        edge = m * np.finfo(np.float64).eps * np.abs(gamma).max()  # below it a gamma is zero to round-off
         if not gamma[0] > edge:
             S_cc0, sigma = np.full((m, m), np.nan), np.full((m, m), np.nan)
             return ConcentrationFit(
@@ -714,12 +728,14 @@ def state_anchor(runs, mobilities, *, counts, temperature: float, procedure: Anc
     if failed:
         _LOG.warning("the S_cc(0) fit failed for %d of %d runs at T=%g with atom numbers %s; they count as unsure. "
                      "The first, run %d: %s", len(failed), len(runs), temperature, numbers.tolist(), *failed[0])
-    # An infinite S_cc(0) is no curve with a gap: it has its own class, unstable.
-    crossing = [index for index, fit in enumerate(fits) if np.all(np.isfinite(fit.S_cc0)) and not fit.positive]
-    if crossing or (np.all(np.isfinite(mean_fit.S_cc0)) and not mean_fit.positive):
+    # A failed fit and an infinite S_cc(0) are not positive either, but each has its own class and its own report.
+    crossing = [f"run {index}" for index, fit in enumerate(fits) if not fit.reason and not fit.positive]
+    if not mean_fit.reason and not mean_fit.positive:
+        crossing.append("the mean of the runs")
+    if crossing:
         _LOG.warning("the fitted S_cc(k)^-1 is not positive definite between the shells at T=%g with atom numbers %s, "
-                     "in the fits of runs %s%s: the fitted S_cc(k) is infinite there. Look at S_cc(k)", temperature,
-                     numbers.tolist(), crossing, "" if mean_fit.positive else " and in the fit of their mean")
+                     "in the fit of %s: the fitted S_cc(k) is infinite there. Look at S_cc(k)",
+                     temperature, numbers.tolist(), ", ".join(crossing))
     mean_mobility = np.mean(mobilities, axis=0)
     symmetric = 0.5 * (mean_mobility + mean_mobility.T)[present]
     if _has_negative_eigenvalue(symmetric):
@@ -765,7 +781,8 @@ def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.
     failed: such a row, if mixed, still anchors the mobility and the shells. If that fit found an infinite S_cc(0),
     ``Scc0`` and ``Scc0_sigma`` alone are NaN and ``gamma`` starts with 0. ``Scc0_L`` and ``Scc0_Q`` are the fitted L
     and Q. In order 1 Q is zero, and an L at zero with a rising ``S_cc(k)`` says that ``Scc0`` is not measured
-    (module docstring).
+    (module docstring). ``Scc0_positive`` is :attr:`ConcentrationFit.positive` of the pooled fit; if it is false and
+    ``Scc0`` is a number, the row still anchors, so look at its curve.
     """
     names = _species_names(species)
     states = list(states)
@@ -805,6 +822,7 @@ def anchor_tables(states, species) -> tuple[dict[str, np.ndarray], dict[str, np.
         "gamma": _padded([state.fit.gamma for state in states], (n - 1,)),
         "Scc0_n_shells": np.array([state.fit.n_shells for state in states]),
         "Scc0_converged": np.array([state.fit.converged for state in states]),
+        "Scc0_positive": np.array([state.fit.positive for state in states]),
     }
     return m_table, s_table
 

@@ -256,6 +256,18 @@ def test_order_two_never_fits_worse_than_order_one(m):
         assert _misfit(two, k, S, n_modes, ideal) <= _misfit(one, k, S, n_modes, ideal) * (1.0 + 1e-9)
 
 
+def test_order_two_is_held_at_the_shells_and_can_start_from_order_one():
+    """A very noisy curve. No straight line of its inverse is positive definite at every shell, so only the solution
+    of order 1 is a start; and a solver that is not held at the shells ends beyond infinity at one of them."""
+    rng = np.random.default_rng(69)
+    k, n_modes = _shells(5)
+    S = _sampled(rng, _model(k, _positive(rng, 2, 0.2, 3.0), _positive(rng, 2, 1.0, 30.0)), n_modes, frames=2)
+    fit = _fit(k, S, n_modes, ideal=np.eye(2), order=2)
+    assert fit.converged and fit.reason == ""
+    assert np.linalg.eigvalsh(np.linalg.inv(_model(k, fit.A, fit.L, fit.Q))).min() > 0.0
+    np.testing.assert_allclose(fit.gamma[0], 2.177, rtol=1e-3)
+
+
 def test_order_two_follows_a_curve_that_rises_from_zero_wavenumber():
     k, n_modes = _shells(15)
     A, L, Q = 1.0 / 0.07, -20.0, 30.0
@@ -279,6 +291,36 @@ def test_an_infinite_limit_is_a_result_of_order_two(m):
     assert fit.gamma[0] == 0.0
     np.testing.assert_allclose(fit.gamma[1:], [0.21 * 5.0, 0.21 * 8.0][:m - 1], rtol=1e-6)
     np.testing.assert_allclose(fit.A, A, rtol=0.0, atol=1e-5)
+
+
+def test_a_small_gamma_beside_a_large_one_is_measured_in_order_two():
+    k, n_modes = _shells(15)
+    for large, resolved in ((1e6, True), (1e16, False)):
+        A = np.diag([0.4, large])
+        fit = _fit(k, _model(k, A, 10.0 * np.eye(2), np.zeros((2, 2))), n_modes, ideal=np.eye(2), order=2)
+        if resolved:
+            np.testing.assert_allclose(fit.gamma, [0.4, large], rtol=1e-5)
+        else:
+            _assert_failed(fit, 2, 15)
+            assert "singular" in fit.reason
+
+
+@pytest.mark.parametrize("m", [2, 3])
+def test_a_curve_at_the_spinodal_is_infinite_whatever_its_rounding(m):
+    k, n_modes = _shells(15)
+    for seed in range(10):
+        turn, _ = np.linalg.qr(np.random.default_rng(seed).normal(size=(m, m)))
+        A = turn @ np.diag([0.0, 1.0, 2.0][:m]) @ turn.T
+        fit = _fit(k, _model(k, A, 5.0 * np.eye(m)), n_modes, ideal=np.eye(m), order=2)
+        assert fit.converged and "infinite" in fit.reason and fit.gamma[0] == 0.0
+
+
+def test_a_curve_singular_to_round_off_is_a_failed_fit_in_order_two():
+    k, n_modes = _shells(10)
+    for seed in range(40):
+        turn, _ = np.linalg.qr(np.random.default_rng(seed).normal(size=(2, 2)))
+        S = np.einsum("ai,si,bi->sab", turn, np.outer(1.0 / (1.0 + k ** 2), [1.0, 1e-16]), turn)
+        assert not _fit(k, 0.5 * (S + S.transpose(0, 2, 1)), n_modes, ideal=np.eye(2), order=2).converged
 
 
 def test_order_two_needs_five_shells():
@@ -412,7 +454,8 @@ def test_too_few_shells_say_so(m):
     assert not any(np.shares_memory(one, other) for one, other in itertools.combinations(arrays, 2))
 
 
-def test_a_solver_that_stops_early_says_so(monkeypatch):
+@pytest.mark.parametrize("order", [1, 2])
+def test_a_solver_that_stops_early_says_so(monkeypatch, order):
     solve = structure_factor.least_squares
 
     def stopped(*args, **kwargs):
@@ -421,9 +464,9 @@ def test_a_solver_that_stops_early_says_so(monkeypatch):
         return result
 
     k, S, n_modes = _curve(2)
-    gamma = _fit(k, S, n_modes).gamma[0]
+    gamma = _fit(k, S, n_modes, order=order).gamma[0]
     monkeypatch.setattr(structure_factor, "least_squares", stopped)
-    fit = _fit(k, S, n_modes)
+    fit = _fit(k, S, n_modes, order=order)
     _assert_failed(fit, 1, 15)
     assert f"smallest gamma {gamma:.3g}" in fit.reason
 
