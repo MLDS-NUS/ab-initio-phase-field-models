@@ -35,6 +35,12 @@ dimensions (``depth``). What changes is only how a step is executed:
   replays, and so do the refreshes of ``"mean"`` (which rebuild the local Hessian where the ``k = 0`` mode
   moved, as ``rollout_imex`` does), ``"max"`` and the hook; failures flagged before such a refresh are raised
   first. Batched small-matrix factorisations over every cell run in batches of :data:`CELL_CHUNK`.
+* **The stabiliser's options and a row that fails.** ``stabiliser_hessian``, ``bound_present`` (one mask, or one per
+  row), ``bound_block_factor`` and ``keep_modes`` are ``rollout_imex``'s. The correction of ``H`` belongs to the setup
+  (and to a refresh that rebuilds ``H``); the ratios of the masks are found at every refresh, by the solver of
+  ``bound_eig``. With ``on_failure="stop_row"`` a row that fails one of the checks above, or whose state after a step is
+  not finite, stops alone: a mask on the device keeps its state from before that step, its frames are NaN from there
+  on, and ``info["failures"]`` has the step, the kind and the message. The checks add no host sync to the step.
 * **The per-cell matrix products.** The fused path's flux ``M grad(mu)`` and noise field ``amp L w``
   (``L L^T = M + 1e-12 I``) run by :mod:`aipf.rollout.cell_matrix`: on CUDA its generated kernels (one thread per
   cell, the factor in registers, both from one read of ``M``, written into the buffer the transform takes), for
@@ -105,9 +111,10 @@ dimensions (``depth``). What changes is only how a step is executed:
   1.4e-7 of the largest Fourier mode, the ``k = 0`` mode bit for bit). ``info["cell_chunk"]`` is the chunk used and
   ``info["cell_chunk_why"]`` why, with the estimate (``memory_estimate``) and the GPU's ``memory_total``. A box that
   ``"auto"`` would chunk but whose options the slab loop does not run (``rhs="model"``, ``graph=True``,
-  ``cell_fn="compile"``, ``bound_eig="batched"`` or an ``eig_method`` other than ``"auto"`` whatever ``m_stab`` is, or a
-  model whose drift the fused right-hand side is not) raises :class:`torch.cuda.OutOfMemoryError` before anything runs,
-  naming ``cell_chunk``: change the option, or give ``cell_chunk=None`` to run the box whole anyway.
+  ``cell_fn="compile"``, one of :data:`ONE_GPU_OPTIONS`, ``bound_eig="batched"`` or an ``eig_method`` other than
+  ``"auto"`` whatever ``m_stab`` is, or a model whose drift the fused right-hand side is not) raises
+  :class:`torch.cuda.OutOfMemoryError` before anything runs, naming ``cell_chunk``: change the option, or give
+  ``cell_chunk=None`` to run the box whole anyway.
 
 The per-cell function of the fused path is a hook, ``cell_fn(rho, kBT, T) -> (mu_loc, M_or_None)``: ``rho``
 ``(B, n, *grid)`` real, channel second, contiguous; ``kBT`` and ``T`` ``(B,)``; ``mu_loc`` what
@@ -228,8 +235,9 @@ from . import imex as _imex
 from . import mode_update
 from .noise import NOISE_EVAL_FRAC, check_noise_eval
 
-__all__ = ["SpeedUpSPDE", "FusedDrift", "rollout_speedup", "RHS_MODES", "BOUND_EIG_MODES", "CELL_FN_MODES", "EIG_METHODS",
-           "CELL_KERNEL_MAX_WORK", "cell_work", "largest_eigenvalue", "jacobi_largest", "CELL_CHUNK_MODES",
+__all__ = ["SpeedUpSPDE", "FusedDrift", "rollout_speedup", "RHS_MODES", "BOUND_EIG_MODES", "CELL_FN_MODES",
+           "EIG_METHODS", "ON_FAILURE_MODES", "ONE_GPU_OPTIONS", "CELL_KERNEL_MAX_WORK", "cell_work",
+           "largest_eigenvalue", "jacobi_largest", "CELL_CHUNK_MODES",
            "AUTO_CHUNK_MEMORY_SHARE", "CHUNKED_WARN_SHARE", "AUTO_CELL_CHUNK", "RUN_BYTES_PER_CELL", "auto_cell_chunk",
            "PRECISION_MODES", "SETUP_CHECK_MAX_CELLS", "SETUP_CHECK_CROP"]
 
@@ -241,6 +249,9 @@ RHS_MODES = ("auto", "model", "fused")
 
 #: How a ``"bound"`` refresh finds the cells' largest generalised eigenvalue (``"auto"``: ``"batched"``).
 BOUND_EIG_MODES = ("auto", "batched", "exact")
+
+#: What a failed row does: ``"raise"`` (an error for the whole batch) or ``"stop_row"`` (that row stops alone).
+ON_FAILURE_MODES = ("raise", "stop_row")
 
 #: How the batched ``"bound"`` refresh solves the cells' eigenvalue problems (:func:`largest_eigenvalue`).
 EIG_METHODS = ("auto", "kernel", "torch", "eigvalsh")
@@ -305,6 +316,21 @@ _JACOBI_RES_TOL = 1e-12
 #: The device-side checks, in the order ``rollout_imex`` would meet them within a step.
 _CHECKS = ("dc_moved", "cells_nonfinite", "ratio_nonfinite", "ms_nonfinite", "eig_unconverged",
            "inv_singular", "chol", "chol_pred")
+
+#: What else stops a row with ``on_failure="stop_row"``: ``M_s`` refused at a refresh on the host, and a step whose
+#: result is not finite.
+_STOP_CHECKS = ("refused", "state_nonfinite")
+
+#: The options that a box split into slabs (over GPUs or chunked) and a batch spread over GPUs do not take, with the
+#: value that is off.
+ONE_GPU_OPTIONS = {"stabiliser_hessian": None, "bound_present": None, "bound_block_factor": False, "keep_modes": None,
+                   "on_failure": "raise"}
+
+
+def one_gpu_options_given(knobs: dict) -> List[str]:
+    """The names in :data:`ONE_GPU_OPTIONS` that ``knobs`` sets to something else than their default."""
+    return [k for k, off in ONE_GPU_OPTIONS.items()
+            if isinstance(knobs.get(k, off), torch.Tensor) or knobs.get(k, off) != off]
 
 
 def noise_factor_message(cell: int, code: int, row: int, step: int, predictor: bool) -> str:
@@ -1148,7 +1174,10 @@ class SpeedUpSPDE:
     ``rollout_imex``'s ``generator``. Returns the saved states ``(n_saved, B, n, ...)`` on the CPU, saved as
     ``rollout_imex`` saves them. The knobs are ``rollout_imex``'s, declared the same way; ``noise`` is its
     dict, whose ``kBT_noise`` may be one number per row; ``v_ext`` and ``kbt_field`` are one field each, shared
-    by every row (see the module docstring).
+    by every row (see the module docstring). ``bound_present`` is ``(n,)`` or ``(B, n)``; ``stabiliser_hessian``,
+    ``bound_block_factor`` and ``keep_modes`` are one value for every row.
+
+    ``on_failure`` (:data:`ON_FAILURE_MODES`): ``"raise"``, or ``"stop_row"``: a row that fails stops alone.
 
     Execution options: ``rhs`` (:data:`RHS_MODES`), ``cell_fn`` (:data:`CELL_FN_MODES` or a callable),
     ``precision`` (:data:`PRECISION_MODES`: ``"fp32"``, IEEE products at the inputs' dtype, the default;
@@ -1165,7 +1194,9 @@ class SpeedUpSPDE:
                  noise: Optional[dict] = None, depth: Optional[float] = None,
                  bound_margin: Optional[float] = None, refresh_every: Optional[int] = None,
                  v_ext=None, kbt_field=None, stabiliser_log=None,
-                 rhs: str = "auto", cell_fn="auto", graph="auto", bound_eig: str = "auto",
+                 stabiliser_hessian: Optional[str] = None, bound_present: Optional[torch.Tensor] = None,
+                 bound_block_factor: bool = False, keep_modes: Optional[torch.Tensor] = None,
+                 on_failure: str = "raise", rhs: str = "auto", cell_fn="auto", graph="auto", bound_eig: str = "auto",
                  eig_method: str = "auto", n_gpus: int = 1, cell_chunk="auto",
                  precision: str = "fp32"):
         # the declared knobs as given: a run on several GPUs builds its engines (or slab physics) from them
@@ -1173,7 +1204,8 @@ class SpeedUpSPDE:
                            mass_restore=mass_restore, clamp_rho=clamp_rho, noise=noise, depth=depth,
                            bound_margin=bound_margin, refresh_every=refresh_every, rhs=rhs, cell_fn=cell_fn,
                            graph=graph, bound_eig=bound_eig, eig_method=eig_method,
-                           precision=precision)
+                           precision=precision, stabiliser_hessian=stabiliser_hessian, bound_present=bound_present,
+                           bound_block_factor=bound_block_factor, keep_modes=keep_modes, on_failure=on_failure)
         if isinstance(n_gpus, bool) or not isinstance(n_gpus, numbers.Integral) or int(n_gpus) < 1:
             raise ValueError(f"n_gpus must be an int >= 1, got {n_gpus!r}")
         self.n_gpus = int(n_gpus)
@@ -1192,6 +1224,18 @@ class SpeedUpSPDE:
             raise NotImplementedError(
                 "SpeedUpSPDE does not write a stabiliser_log; roll the row out with "
                 "aipf.rollout.imex.rollout_imex to log every freeze of M_s")
+        self.stabiliser_hessian = _imex._check_stabiliser_hessian(stabiliser_hessian)
+        _imex._check_bound_blocks(bound_present, bound_block_factor, m_stab)
+        self.bound_present, self.bound_block_factor = bound_present, bound_block_factor
+        if keep_modes is not None:
+            _imex._check_bool_mask(keep_modes, "keep_modes", "the mode is kept")
+        self.keep_modes = keep_modes
+        if on_failure not in ON_FAILURE_MODES:
+            raise ValueError(f"on_failure must be one of {list(ON_FAILURE_MODES)}, got {on_failure!r}")
+        self.stops = on_failure == "stop_row"
+        given = one_gpu_options_given(self._knobs)
+        if given and self.n_gpus > 1:
+            raise NotImplementedError(f"{', '.join(given)}: on one GPU only, and n_gpus={self.n_gpus}")
         _imex._check_projection(state_proj, state_clamp, domain, mass_restore)
         if clamp_rho is UNDECLARED:
             raise ValueError(
@@ -1265,9 +1309,10 @@ class SpeedUpSPDE:
         return "fused" if fused_form_refusal(self.model) is None else "model"
 
     def _row_setup(self, h0, box, T: float, dt: float, kBT_noise: Optional[float],
-                   kBT_mean: Optional[float] = None) -> dict:
+                   kBT_mean: Optional[float] = None, present: Optional[torch.Tensor] = None) -> dict:
         """What ``rollout_imex`` builds before its time loop, for one row, by its own code; ``kBT_mean``, the mean
-        of a ``kbt_field``, takes the place of ``kB T`` (and ``kBT_mean / kB`` of ``T``), as there."""
+        of a ``kbt_field``, takes the place of ``kB T`` (and ``kBT_mean / kB`` of ``T``), as there. ``present``
+        ``(n,)``: the row's ``bound_present``."""
         model, ndim = self.model, self.ndim
         real, cplx, fp64 = self.real, self.cplx, self.fp64
         device = h0.device
@@ -1283,16 +1328,19 @@ class SpeedUpSPDE:
         if kBT_mean is not None:
             kBT = kBT_mean
             T_t = torch.tensor([kBT / self.kB], device=device, **t_kw)
-        Hb = _imex.local_hessian(model, rho_bar, kBT)
         ops = _imex._scheme_ops(model, h0, n, ndim, real, device)
         N = math.prod(ops.grid)
         ks = ops.k_axes(boxes)
         kmag = torch.sqrt(k_squared(ks))[:, 0]
         k2 = (kmag * kmag).unsqueeze(-1).unsqueeze(-1)
         W_k = model.kernel.w_hat(kmag)
-        H_k = W_k + Hb
+        if self.stabiliser_hessian == "psd_local":
+            _imex._check_kernel_psd(W_k)
+        H_k, hessian = _imex._frozen_hessian(model, W_k, rho_bar, kBT, self.stabiliser_hessian)
+        blocks = None if present is None else (present, self.bound_block_factor)
+        ratios = {}
         M_s = _imex._frozen_mobility(model, h0, ops, T_t, rho_bar, n, ndim, self.m_stab, self.hook,
-                                     self.bound_margin, None, 0)
+                                     self.bound_margin, None, 0, blocks, ratios)
         frac = filt = None
         amp = amp_floor = None
         if kBT_noise is not None:
@@ -1306,9 +1354,9 @@ class SpeedUpSPDE:
             if frac is not None:
                 amp_floor = float(noise["predictor_floor"])
         A_inv, MH, A_pred_inv, MH_pred = _imex._operators(M_s, H_k, k2, dt, n, device, real, cplx, frac)
-        row = dict(boxes=boxes, rho_bar=rho_bar, T_t=T_t, kBT=kBT, Hb=Hb, ks=ks, k2=k2, H_k=H_k, W_k=W_k,
-                   M_s=M_s, filt=filt, amp=amp, frac=frac, amp_floor=amp_floor, A_inv=A_inv, MH=MH,
-                   A_pred_inv=A_pred_inv, MH_pred=MH_pred, ops=ops)
+        row = dict(boxes=boxes, rho_bar=rho_bar, T_t=T_t, kBT=kBT, ks=ks, k2=k2, H_k=H_k, W_k=W_k,
+                   hessian=hessian, blocks=blocks, ratios=ratios, M_s=M_s, filt=filt, amp=amp, frac=frac,
+                   amp_floor=amp_floor, A_inv=A_inv, MH=MH, A_pred_inv=A_pred_inv, MH_pred=MH_pred, ops=ops)
         if self.source == _imex.BOUND:
             M_bar = _imex._mean_mobility(model, rho_bar, T_t, n, ndim)
             lam, lam_floored, V = _imex._floored_eigh(M_bar)
@@ -1320,6 +1368,9 @@ class SpeedUpSPDE:
             else:
                 row["M_ref"] = M_bar.to(torch.float64)
             row["floored"] = floored
+            if present is not None:
+                base = 0.5 * (row["M_ref"] + row["M_ref"].T)
+                row["M_sym"], row["W_present"] = base, _imex._present_whitening(base[None], present[None])[0]
             row["M_bar"] = M_bar
         if self.rhs == "fused":
             row["W_fwd"], row["km"] = self._fused_row(h0, boxes)
@@ -1411,9 +1462,12 @@ class SpeedUpSPDE:
             # rollout_imex's projection checks its floor on entry (aipf.solve.project_state)
             check_state_projection("floor", self.state_clamp, None)
 
+        present = _imex._check_bound_present(self.bound_present, self.bound_block_factor, self.m_stab, n, B,
+                                             self.device)
+        self._keep = _imex._check_keep_modes(self.keep_modes, rho_hat0, model)
         self._fields = self._build_fields(Ts)
         rows = [self._row_setup(rho_hat0[b:b + 1], box_rows[b], Ts[b], dts[b], kBT_noise[b],
-                                self._fields.kBT_mean)
+                                self._fields.kBT_mean, None if present is None else present[b])
                 for b in range(B)]
         self.rows = rows
         r0 = rows[0]
@@ -1456,6 +1510,11 @@ class SpeedUpSPDE:
                 if r["floored"]:
                     _LOG.warning("m_stab='bound', row %d: M(rho_bar) has its eigenvalues floored; M_s is "
                                  "built from the floored matrix at every refresh", b)
+        self._present = present                                           # (B, n) or None
+        if present is not None:
+            self._all_present = present.all(-1)
+            self._M_sym = torch.stack([r["M_sym"] for r in rows])         # (B, n, n) float64, both
+            self._W_present = torch.stack([r["W_present"] for r in rows])
         self.dc_mask = _dc_mask(rho_hat0.shape[-ndim:], ndim, dev)
         # the per-cell flux and noise products and the per-mode products of the update: the generated kernels
         # where the rules take them (fused path only; the model's right-hand side keeps the batched products and
@@ -1493,15 +1552,25 @@ class SpeedUpSPDE:
         # what the rows' setup built and the batch now holds concatenated (the per-row operators, kernels and
         # wavenumbers) is not kept twice; a row keeps what rollout_imex's own refresh reads
         for r in rows:
-            for k in ("A_inv", "MH", "A_pred_inv", "MH_pred", "W_fwd", "km", "km_noise", "filt", "boxes", "Hb",
-                      "ks", "M_s", "W_white", "M_ref", "M_bar"):
+            for k in ("A_inv", "MH", "A_pred_inv", "MH_pred", "W_fwd", "km", "km_noise", "filt", "boxes",
+                      "ks", "M_s", "W_white", "M_ref", "M_bar", "M_sym", "W_present"):
                 r.pop(k, None)
         # device-side checks: the first step (1-based; 0 = never) at which each one failed, per row, and
         # what the message needs
-        self.fail_step = {k: torch.zeros(B, dtype=torch.int64, device=dev) for k in _CHECKS}
-        self.fail_val = {k: torch.zeros(B, 2, dtype=torch.float64, device=dev) for k in _CHECKS}
+        self._kinds = _CHECKS + (_STOP_CHECKS if self.stops else ())
+        self.fail_step = {k: torch.zeros(B, dtype=torch.int64, device=dev) for k in self._kinds}
+        self.fail_val = {k: torch.zeros(B, 2, dtype=torch.float64, device=dev) for k in self._kinds}
+        self.stopped = torch.zeros(B, dtype=torch.bool, device=dev) if self.stops else None
+        self._refusals: Dict[int, str] = {}
         self.step_t = torch.zeros((), dtype=torch.int64, device=dev)
         self.r_used_max = torch.zeros(B, dtype=torch.float64, device=dev)
+        # bound_present: the largest ratio of the present species and the largest factor, the setup's freeze included
+        self.r_present_max = self.r_block_max = None
+        if present is not None:
+            self.r_present_max = torch.tensor([r["ratios"]["r_present"] for r in rows], dtype=torch.float64, device=dev)
+            if self.bound_block_factor:
+                self.r_block_max = torch.tensor([r["ratios"]["r_block"] for r in rows], dtype=torch.float64,
+                                                device=dev)
 
     def _keep_for_refresh(self, eager: bool, batched: bool) -> None:
         """Free what no refresh of this run reads: the batched refresh reads ``H_k`` and ``dt k^2``, rollout_imex's
@@ -1535,7 +1604,10 @@ class SpeedUpSPDE:
     # ------------------------------------------------------------------------------------ the checks ----
 
     def _flag(self, kind: str, bad: torch.Tensor, v0=None, v1=None) -> None:
-        """Record ``bad`` ``(B,)`` at the current step for rows that have not failed ``kind`` yet."""
+        """Record ``bad`` ``(B,)`` at the current step for rows that have not failed ``kind`` yet; a row that has
+        stopped is ignored."""
+        if self.stops:
+            bad = bad & ~self.stopped
         new = bad & (self.fail_step[kind] == 0)
         self.fail_step[kind].copy_(torch.where(new, self.step_t, self.fail_step[kind]))
         vals = []
@@ -1547,49 +1619,91 @@ class SpeedUpSPDE:
         v = torch.stack(vals, -1)
         self.fail_val[kind].copy_(torch.where(new.unsqueeze(-1), v, self.fail_val[kind]))
 
-    def _raise_failures(self) -> None:
-        steps = torch.stack([self.fail_step[k] for k in _CHECKS])              # (K, B)
+    def _stop_failed(self, h: torch.Tensor) -> torch.Tensor:
+        """``on_failure="stop_row"``, after a step gave ``h``: a row that failed a check of this step, or whose ``h`` is
+        not finite, stops, and every stopped row keeps the state from before its failed step."""
+        self._flag("state_nonfinite", ~torch.isfinite(h).flatten(1).all(-1))
+        self.stopped.copy_(torch.stack([s > 0 for s in self.fail_step.values()]).any(0))
+        return torch.where(self.stopped.view((self.B,) + (1,) * (self.ndim + 1)), self.state, h)
+
+    def _projected(self, h: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
+        """The state after the projection took ``h`` to ``new``. With ``on_failure="stop_row"`` a row whose ``new`` is
+        not finite (the density of a finite ``h`` can overflow) stops and keeps ``h``."""
+        if not self.stops:
+            return new
+        bad = ~torch.isfinite(new).flatten(1).all(-1)
+        self._flag("state_nonfinite", bad)
+        self.stopped.logical_or_(bad)
+        return torch.where(bad.view((self.B,) + (1,) * (self.ndim + 1)), h, new)
+
+    def _stop_on_host(self, b: int, kind: str, step: int, message: str) -> None:
+        """Stop row ``b``, which failed ``kind`` on the host before ``step`` ran."""
+        self.fail_step[kind][b] = step
+        self.stopped[b] = True
+        self._refusals[b] = message
+
+    def _failures(self) -> List[tuple]:
+        """``(step, order of the check, row, kind, v0, v1)`` of everything recorded so far, earliest step first, then
+        ``rollout_imex``'s order within a step, then the row (one host sync where nothing was recorded)."""
+        steps = torch.stack([self.fail_step[k] for k in self._kinds])          # (K, B)
         if not bool((steps > 0).any()):
-            return
-        steps = steps.cpu()
-        vals = {k: self.fail_val[k].cpu() for k in _CHECKS}
-        big = int(steps.max()) + 1
-        # earliest step first, then rollout_imex's order within a step, then the row
-        best = min(((int(steps[i, b]) if int(steps[i, b]) > 0 else big, i, b)
-                    for i in range(len(_CHECKS)) for b in range(self.B)))
-        s, i, b = best
-        kind = _CHECKS[i]
-        v0, v1 = float(vals[kind][b, 0]), float(vals[kind][b, 1])
+            return []
+        steps = steps.tolist()
+        vals = [self.fail_val[k].tolist() for k in self._kinds]
+        return sorted((steps[i][b], i, b, kind, *vals[i][b])
+                      for i, kind in enumerate(self._kinds) for b in range(self.B) if steps[i][b] > 0)
+
+    def _raise_failures(self) -> None:
+        """Raise the first recorded failure; with ``on_failure="stop_row"`` only one that is no result of its row: an
+        eigenvalue solve that did not converge, or a finite ``k = 0`` mode that moved."""
+        for s, _, b, kind, v0, v1 in self._failures():
+            if not self.stops or kind == "eig_unconverged" or (kind == "dc_moved" and v0 == 0.0):
+                raise self._failure(s, b, kind, v0, v1)
+
+    def _row_failures(self) -> List[Optional[dict]]:
+        """``info["failures"]``: per row ``None``, or the step, the kind and the message of what stopped it."""
+        out: List[Optional[dict]] = [None] * self.B
+        for s, _, b, kind, v0, v1 in self._failures():
+            if out[b] is None:
+                out[b] = {"step": s, "kind": kind, "message": str(self._failure(s, b, kind, v0, v1))}
+        return out
+
+    def _failure(self, s: int, b: int, kind: str, v0: float, v1: float) -> Exception:
+        """The error of a failed check ``kind`` in row ``b`` at step ``s``, with ``rollout_imex``'s message."""
         where = f" [SpeedUpSPDE: row {b}, step {s}]"
+        if b in self._refusals:
+            return ValueError(self._refusals[b] + where)
+        if kind == "state_nonfinite":
+            return ValueError("the state after the step is non-finite" + where)
         if kind == "dc_moved" and v0 != 0.0:
-            raise ValueError(
+            return ValueError(
                 "m_stab='bound': M(rho_bar), the mobility at the mean density, is non-finite: the state's "
                 "k = 0 mode is" + " non-finite" + where)
         if kind == "dc_moved":
-            raise NotImplementedError(
+            return NotImplementedError(
                 "SpeedUpSPDE: the k = 0 mode moved, where rollout_imex would rebuild the local Hessian at "
                 "the new rho_bar before refreshing M_s; roll this run out with rollout_imex" + where)
         if kind == "cells_nonfinite":
-            raise ValueError(
+            return ValueError(
                 f"m_stab='bound': the mobility is non-finite at {int(v0)} of {self.N} cells (a "
                 f"non-finite state, or a mobility undefined there); r cannot bound it" + where)
         if kind == "ratio_nonfinite":
-            raise ValueError(
+            return ValueError(
                 f"m_stab='bound': r, the cells' largest generalised eigenvalue against M(rho_bar), is "
                 f"non-finite (max {v0!r})" + where)
         if kind == "ms_nonfinite":
-            raise ValueError(
+            return ValueError(
                 f"m_stab='bound': M_s = {self.bound_margin!r} * {v0!r} * M(rho_bar) is non-finite in "
                 f"{self.real}" + where)
         if kind == "eig_unconverged":
-            raise RuntimeError(
+            return RuntimeError(
                 f"SpeedUpSPDE: the batched Jacobi eigenvalue solve of m_stab='bound' left an off-diagonal "
                 f"residual {v0!r} (relative) at a cell; use bound_eig='exact'" + where)
         if kind == "inv_singular":
-            raise torch.linalg.LinAlgError(
+            return torch.linalg.LinAlgError(
                 f"linalg.inv: (Batch element {int(v0)}): The diagonal element {int(v1)} is zero, the "
                 f"inversion could not be completed because the input matrix is singular." + where)
-        raise torch.linalg.LinAlgError(noise_factor_message(int(v0), int(v1), b, s, kind == "chol_pred"))
+        return torch.linalg.LinAlgError(noise_factor_message(int(v0), int(v1), b, s, kind == "chol_pred"))
 
     # ---------------------------------------------------------------------------------- the pieces ----
 
@@ -1653,11 +1767,50 @@ class SpeedUpSPDE:
         self._flag("ratio_nonfinite", ~rfin & (nbad == 0), r_raw)
         self._flag("eig_unconverged", (res > _JACOBI_RES_TOL).any(-1) & rfin, res.amax(-1))
         r_used = r_raw.clamp(min=1.0)
-        self.r_used_max.copy_(torch.maximum(self.r_used_max, r_used))
+        if not self.stops:
+            self.r_used_max.copy_(torch.maximum(self.r_used_max, r_used))
         M_s = ((self.bound_margin * r_used).view(B, 1, 1) * self.M_ref).to(self.real)
+        blocks = []
+        if self._present is not None:
+            M_blocks, blocks = self._bound_blocks(cells64, r_used, rfin)
+            M_s = torch.where(self._all_present.view(B, 1, 1), M_s, M_blocks)
         msfin = torch.isfinite(M_s).flatten(1).all(-1)
+        if self.stops:
+            self._record_max(self.r_used_max, r_used, msfin)
+        for largest, value in blocks:
+            self._record_max(largest, value, msfin)
         self._flag("ms_nonfinite", ~msfin & rfin & (nbad == 0), r_used)
         return M_s
+
+    def _bound_blocks(self, cells64, r_used, rfin) -> tuple:
+        """``M_s`` of ``bound_present`` for every row (:func:`aipf.rollout.imex._block_ratios`), and what the largest
+        ratios are updated with: ``[(buffer, value (B,)), ...]``."""
+        B, n = self.B, self.n
+
+        def ratios(W, cells):
+            if B == 1:                                                     # rollout_imex's expression, for its bits
+                C = W[:, None] @ cells @ W[:, None]
+            else:                                                          # W C W, transposed: one product per row
+                C = (cells.reshape(B, -1, n) @ W).view(B, -1, n, n)
+                C = (C.transpose(-1, -2).reshape(B, -1, n) @ W).view(B, -1, n, n)
+            lam, res = largest_eigenvalue(0.5 * (C + C.transpose(-1, -2)), self.eig_method)
+            self._flag("eig_unconverged", (res > _JACOBI_RES_TOL).any(-1) & rfin, res.amax(-1))
+            return lam
+
+        r_p, M_b, factor = _imex._block_ratios(self._M_sym, self.W_white, cells64, r_used, self._present,
+                                               self.bound_block_factor, self._W_present, ratios)
+        out = [(self.r_present_max, torch.where(self._all_present, r_used, r_p))]
+        scale = self.bound_margin
+        if factor is not None:
+            scale = (self.bound_margin * factor).view(B, 1, 1)
+            out.append((self.r_block_max, torch.where(self._all_present, torch.ones_like(factor), factor)))
+        return (scale * M_b).to(self.real), out
+
+    def _record_max(self, largest, value, good) -> None:
+        """``largest = max(largest, value)`` in the rows ``good`` that have not stopped."""
+        if self.stops:
+            good = good & ~self.stopped
+        largest.copy_(torch.where(good, torch.maximum(largest, value), largest))
 
     def _refresh_batched(self, M):
         """Re-freeze ``M_s`` for every row from the cells' mobility and rebuild the operators in place."""
@@ -1674,22 +1827,49 @@ class SpeedUpSPDE:
             self.MH_pred.copy_(MH_pred)
 
     def _refresh_eager(self, step: int) -> None:
-        """``rollout_imex``'s refresh for every row, by its own functions (host syncs allowed)."""
+        """``rollout_imex``'s refresh for every row, by its own functions (host syncs allowed). With
+        ``on_failure="stop_row"`` a stopped row is skipped, and a refusal stops its row."""
         model, ndim, n = self.model, self.ndim, self.n
-        N = self.N
+        stopped = self.stopped.tolist() if self.stops else [False] * self.B
         for b, row in enumerate(self.rows):
+            if stopped[b]:
+                continue
             h = self.state[b:b + 1]
             now = _imex._mean_density(h, ndim)
             if not torch.equal(now, row["rho_bar"]):
                 row["rho_bar"] = now
-                row["H_k"] = row["W_k"] + _imex.local_hessian(model, now, row["kBT"])
+                row["H_k"], row["hessian"] = _imex._frozen_hessian(model, row["W_k"], now, row["kBT"],
+                                                                   self.stabiliser_hessian)
                 if self.H_k is not None:
                     self.H_k[b:b + 1].copy_(row["H_k"])
                 self.rho_bar[b].copy_(now)
-            M_s = _imex._frozen_mobility(model, h, row["ops"], row["T_t"], row["rho_bar"], n, ndim,
-                                         self.m_stab, self.hook, self.bound_margin, None, step)
-            A_inv, MH, A_pred_inv, MH_pred = _imex._operators(
-                M_s, row["H_k"], row["k2"], self.dts[b], n, self.device, self.real, self.cplx, self.frac)
+            ratios = {}
+            try:
+                M_s = _imex._frozen_mobility(model, h, row["ops"], row["T_t"], row["rho_bar"], n, ndim,
+                                             self.m_stab, self.hook, self.bound_margin, None, step, row["blocks"],
+                                             ratios)
+            except _imex.StabiliserRefused as exc:
+                if not self.stops:
+                    raise
+                self._stop_on_host(b, "refused", step + 1, str(exc))
+                continue
+            except torch.linalg.LinAlgError as exc:            # m_stab="max" solves for a non-finite mobility too
+                if not self.stops or self.source != "max" or bool(torch.isfinite(
+                        model.mobility(row["ops"].irfft(h * self.N), row["T_t"])).all()):
+                    raise
+                self._stop_on_host(b, "refused", step + 1, f"m_stab='max': the mobility is non-finite ({exc})")
+                continue
+            try:
+                A_inv, MH, A_pred_inv, MH_pred = _imex._operators(
+                    M_s, row["H_k"], row["k2"], self.dts[b], n, self.device, self.real, self.cplx, self.frac)
+            except torch.linalg.LinAlgError as exc:            # a singular operator, which has no inverse
+                if not self.stops:
+                    raise
+                self._stop_on_host(b, "inv_singular", step + 1, str(exc))
+                continue
+            for largest, key in ((self.r_present_max, "r_present"), (self.r_block_max, "r_block")):
+                if largest is not None:
+                    largest[b].clamp_(min=ratios[key])
             if self.real_ops:
                 # rollout_imex's operators are a real dtL made complex: their real parts are the operators
                 A_inv, MH = A_inv.real, MH.real
@@ -1701,7 +1881,6 @@ class SpeedUpSPDE:
             if self.frac is not None:
                 self.A_pred_inv[b:b + 1].copy_(A_pred_inv)
                 self.MH_pred[b:b + 1].copy_(MH_pred)
-        del N
 
     def _draw(self):
         ws = [torch.randn((1, self.n, self.ndim, *self.grid), generator=g, device=self.device,
@@ -1800,6 +1979,8 @@ class SpeedUpSPDE:
             ok = (rho_r >= float(self.state_clamp)).flatten(1).all(-1)
         else:
             ok = (rho_r >= self.lo_t).flatten(1).all(-1)
+        if self.stops:
+            ok = ok | self.stopped
         return rho_r, flat, inside, ok
 
     def _project_rest(self, h, test: list):
@@ -1981,17 +2162,26 @@ class SpeedUpSPDE:
         new = (self.A_inv @ rhs).squeeze(-1).permute(*to_second)
         return self._hermitianize(new)
 
+    def _step_result(self, refresh: bool) -> torch.Tensor:
+        """:meth:`_step`, then the modes outside ``keep_modes`` set to zero and the failed rows stopped: what the state
+        projection takes."""
+        h = self._step(refresh)
+        if self._keep is not None:
+            h = _imex._keep_only(h, self._keep)
+        return self._stop_failed(h) if self.stops else h
+
     def _advance(self, refresh: bool) -> None:
         """One step, every pass of the state projection in it."""
         self.step_t.add_(1)
-        self.state.copy_(self._project(self._step(refresh)))
+        h = self._step_result(refresh)
+        self.state.copy_(self._projected(h, self._project(h)))
 
     def _advance_head(self, refresh: bool) -> torch.Tensor:
         """A step up to the state projection's first test (the projection's exit): the state takes the step's
         result, which a row that passes the test keeps; the result and the test are kept for
         :meth:`_advance_tail`. Returns ``True`` (a 0-dim tensor on the device) where a row failed the test."""
         self.step_t.add_(1)
-        h = self._step(refresh)
+        h = self._step_result(refresh)
         test = self._project_test(h)
         self.state.copy_(h)
         self._pending = (h, test)
@@ -2002,7 +2192,7 @@ class SpeedUpSPDE:
         :meth:`_advance` would have given, bit for bit."""
         h, test = self._pending[0], [self._pending[1]]
         self._pending = None
-        self.state.copy_(self._project_rest(h, test))
+        self.state.copy_(self._projected(h, self._project_rest(h, test)))
 
     # ----------------------------------------------------------------------------------------- graph ----
 
@@ -2010,6 +2200,7 @@ class SpeedUpSPDE:
         out = [self.state, self.step_t, self.r_used_max, self.M_s, self.A_inv, self.MH]
         if self.frac is not None:
             out += [self.A_pred_inv, self.MH_pred]
+        out += [t for t in (self.stopped, self.r_present_max, self.r_block_max) if t is not None]
         out += list(self.fail_step.values()) + list(self.fail_val.values())
         return out
 
@@ -2205,7 +2396,7 @@ class SpeedUpSPDE:
                          "matrix_ops_why": self.matrix_ops_why, "mode_ops": self.mode_ops,
                          "mode_ops_why": self.mode_ops_why, "setup_check": self._setup_check,
                          "projection_exit": proj_exit, **self._cell_fn_info, **chunk[1]}
-            traj = [self.state.to("cpu", copy=True)]
+            traj = [self._frame()]
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
             proj_steps = 0 if proj_exit else None
@@ -2233,21 +2424,40 @@ class SpeedUpSPDE:
                     self._advance(kind)
                 if step % save_every == 0 or step == n_steps:
                     self._raise_failures()
-                    traj.append(self.state.to("cpu", copy=True))
+                    traj.append(self._frame())
             self._raise_failures()
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
             # wall time of the stepping loop, saved frames and checks included (setup and capture are not)
             self.info["loop_seconds"] = time.perf_counter() - t0
             self.info["projection_steps"] = proj_steps
+            self.info.update(self._row_info())
             if self.source == _imex.BOUND and refresh is not None:
-                r_max = float(self.r_used_max.max())
+                r_max = float((self.r_used_max.masked_fill(self.stopped, 0.0) if self.stops else self.r_used_max).max())
                 if r_max > _imex._BOUND_WARN_R:
-                    _LOG.warning("m_stab='bound': r reached %r; M_s is that multiple of M(rho_bar), so the "
-                                 "frozen operator damps strongly along its weak directions", r_max)
+                    _LOG.warning("m_stab='bound': r reached %r; M_s is that multiple of M(rho_bar)%s, so the "
+                                 "frozen operator damps strongly along its weak directions", r_max,
+                                 "" if self._present is None else " for an absent species")
             del graphs
         out = torch.stack(traj)                                               # (S, B, n, ...)
         return out
+
+    def _frame(self) -> torch.Tensor:
+        """The state on the CPU, NaN in the rows that have stopped."""
+        frame = self.state.to("cpu", copy=True)
+        if self.stops:
+            frame[self.stopped.cpu()] = complex("nan+nanj")
+        return frame
+
+    def _row_info(self) -> dict:
+        """What :attr:`info` says per row about the stabiliser's options and ``on_failure``, ``None`` for an option
+        that is off."""
+        hessian = self.stabiliser_hessian is not None
+        return {"n_clipped": [r["hessian"]["n_clipped"] for r in self.rows] if hessian else None,
+                "min_eig": [r["hessian"]["min_eig"] for r in self.rows] if hessian else None,
+                "r_present_max": None if self.r_present_max is None else self.r_present_max.tolist(),
+                "r_block_max": None if self.r_block_max is None else self.r_block_max.tolist(),
+                "failures": self._row_failures() if self.stops else None}
 
     def _resolve_cell_fn(self):
         """The fused path's per-cell function, checked once against the model's forward on the initial state;
