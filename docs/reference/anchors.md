@@ -131,7 +131,7 @@ system. The tables do not store it, so record it beside them.
 | `structure_order` | 1 or 2: the fitted inverse goes up to `k^2` or `k^4` | none | 4 | 2 |
 | `structure_k_max` | the fit of `S_cc(0)` reads the shells below it | 1/length | 4, 8 | 0.9 1/Angstrom |
 | `mixed_min` | a run is mixed from this `gamma_1` up | none | 5 | 0.15 |
-| `unstable_max` | a run is unstable from this `gamma_1` down | none | 5 | 0.05 |
+| `unstable_max` | a run is unstable from this `gamma_1` down | none | 5 | 0.02 |
 | `lags` | the time differences `dt`, three or more, increasing | frames | 6 | 1 to 10 |
 | `min_lag` | shorter lags are not used in the line in `dt` | time | 6 | 0.06 ps |
 | `extrapolation_k_max` | the line in `k^2` reads the shells up to it | 1/length | 6 | 1.5 1/Angstrom |
@@ -171,7 +171,7 @@ kB = 8.617333262e-5            # eV/K
 frame_interval = 0.02          # ps between frames
 reference_rule = "time_mean"   # the rule the mode labels were chosen under
 procedure = AnchorProcedure(
-    window_start=0.5, structure_order=2, structure_k_max=0.9, mixed_min=0.15, unstable_max=0.05, agreement=0.8,
+    window_start=0.5, structure_order=2, structure_k_max=0.9, mixed_min=0.15, unstable_max=0.02, agreement=0.8,
     lags=tuple(range(1, 11)), min_lag=0.06, extrapolation_k_max=1.5)
 
 anchors = []
