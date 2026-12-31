@@ -111,7 +111,8 @@ declares none. See [functional.md](functional.md#two-dimensions).
 
 These keyword arguments of `rollout_imex` extend how `M_s` and `H` are frozen, and `keep_modes` what is kept after a
 step. Each is off by default, and a call that leaves them off is the scheme above, bit for bit. They are rollout
-options: of the functions here `rollout_imex` and `rollout_imex_diff` take all of them. `Noise.m_stab` still declares `mean` or `max` (and its refusal names those two), and the
+options: `rollout_imex` and `rollout_imex_diff` take all of them, and `rollout_speedup` all but `stabiliser_log`
+([its form of them](#the-stabilisers-options-and-a-row-that-fails)). `Noise.m_stab` still declares `mean` or `max` (and its refusal names those two), and the
 drivers and the CLI pass neither these arguments nor `"bound"`.
 
 | `M_s` source | frozen at |
@@ -396,6 +397,7 @@ makes the same choices on the same kind of GPU.
 | `rhs` | `"auto"`, `"fused"`, `"model"` | `"fused"` evaluates the drift `div(M grad(mu_loc + W * rho))` itself in one pass, `mu_loc` and `M` once per cell and step; `"model"` calls the model's forward. `"auto"` takes `"fused"` for a `NonlocalKernel` whose `forward`, `mobility` and chemical potential are the class's own (not overridden in a subclass and not replaced on the instance) and that has no forward hook. The fused drift is checked against the forward on the initial state |
 | `cell_fn` | `"auto"`, `"kernel"`, `"model"`, `"compile"`, a callable | the fused pass's per-cell `mu_loc` and `M`: a GPU kernel generated for the model (`"kernel"`), the model's own functions (`"model"`), those under `torch.compile`, or a hook `cell_fn(rho, kBT, T) -> (mu_loc, M or None)`. `"auto"` takes the kernel for a float32 state on CUDA when the model's per-cell work is at most `CELL_KERNEL_MAX_WORK` multiply-adds, else the model's functions. A hook and `"compile"` refuse `v_ext` and `kbt_field` |
 | `precision` | `"fp32"`, `"tf32x3"`, `"fp16"` | the products of the cell kernel: IEEE at the run's dtype (the default); three TF32 products per float32 product, which differ from float32 at round-off; half-precision operands with float32 sums, for noisy ensembles only (refused without noise). The last two need the fused path and the kernel, on CUDA in float32 |
+| `on_failure` | `"raise"`, `"stop_row"` | a row that fails raises for the whole batch, or stops alone ([below](#the-stabilisers-options-and-a-row-that-fails)) |
 | `n_gpus` | an int `>= 1` | the GPUs of this node to run on ([Several GPUs](#several-gpus-n_gpus)) |
 | `info` | a dict | receives what ran and why (below) |
 
@@ -424,7 +426,8 @@ model's functions); `matrix_ops` and `mode_ops` (`"kernel"` or `"torch"`), with 
 `graph_error`; `cell_chunk` and `cell_chunk_why`, with `memory_estimate`, `memory_total`, `memory_share` and
 `cell_activations` (and, where a box is chunked, `memory_estimate_chunked`); `precision`, `dtype`, `cell_fn_check`
 (the reduced-precision kernel's agreement with the model's functions) and `tf32_caller` (the caller's TF32 flags);
-`fields` (the fields given); `loop_seconds`, the wall time of the stepping loop with setup and capture excluded (on
+`fields` (the fields given); `n_clipped`, `min_eig`, `r_present_max`, `r_block_max` and `failures`
+([one entry per row](#the-stabilisers-options-and-a-row-that-fails)); `loop_seconds`, the wall time of the stepping loop with setup and capture excluded (on
 several GPUs rank 0's, and for a batch split by rows the slowest GPU's; a box split over GPUs or chunked has no
 warm-up step before its loop, so there it includes the first steps' one-time costs, the graph's capture among
 them, and a speed per step is best taken from the difference of two runs, as in the speed table below); and on
@@ -495,6 +498,46 @@ spacing, every row, with the crop of each field (`"cells+crop"`). Each compariso
 tolerance. With `rhs="model"` there is no check (`None`). With `cell_fn="compile"` the compiled function is
 compiled again at the shapes of those runs and of the crop, which slows the setup only.
 
+### The stabiliser's options and a row that fails
+
+`stabiliser_hessian`, `bound_present`, `bound_block_factor` and `keep_modes` mean what they mean in `rollout_imex`
+([above](#the-stabiliser-m_stabbound-refreshes-and-the-log)), with either `rhs` and either `bound_eig`, inside the CUDA
+graph too. `bound_present` is `(n,)` for every row or `(B, n)`, one mask per row; the others are one value for the
+batch. In place of a `stabiliser_log`, `info` has one entry per row, or `None` for an option that is off:
+
+| `info` key | per row |
+|---|---|
+| `n_clipped`, `min_eig` | with `stabiliser_hessian`: the number of matrices with a negative eigenvalue and the smallest eigenvalue, of the last `H` that was built (the setup's, unless a refresh found that `rho_bar` had moved) |
+| `r_present_max` | with `bound_present`: the largest ratio of the present species over all freezes of `M_s`, the setup's included |
+| `r_block_max` | with `bound_block_factor=True`: the largest factor, likewise |
+| `failures` | with `on_failure="stop_row"`: `None`, or `{"step", "kind", "message"}` of what stopped the row |
+
+With `"batched"`, each of `bound_present` and `bound_block_factor` adds one more eigenvalue solve per cell and refresh.
+
+**`on_failure`.** By default an error in one row raises for the whole batch, at the next saved frame at the latest,
+and a state that turns non-finite is an error only where a check of `M_s` or of the noise meets it. With
+`on_failure="stop_row"` a row that fails stops alone. Its saved frames are NaN from the step that failed, and the other
+rows run on as if it had not failed. The result of every step is checked as well, so a non-finite state is always a
+failure, on the last step too. `kind` is
+
+| `kind` | what failed |
+|---|---|
+| `state_nonfinite` | the state after the step |
+| `cells_nonfinite`, `ratio_nonfinite`, `ms_nonfinite` | the cells' mobility, `r`, or `M_s` at a `"batched"` refresh |
+| `refused` | `M_s` at a refresh on the host: `bound_eig="exact"`, `m_stab="max"` or the hook |
+| `inv_singular` | the inverse of the frozen operator |
+| `chol`, `chol_pred` | the Cholesky factor of the noise, at the state or at the predicted state |
+
+The same failure can have another `kind` with another `bound_eig` or on another device: on CUDA a NaN mobility passes
+the eigenvalue solve of `"max"` and the Cholesky factor, and is met in the state, at the same step. `step` is the step
+that could not be done, counted from 1, so the last good state is that of `step - 1`. A stopped row still takes its
+share of the time. Three failures are not the result of one row and raise in both modes: a refusal at the setup, an
+eigenvalue solve that did not converge, and with `"batched"` a finite `k = 0` mode that moved (`"exact"` rebuilds `H`
+there).
+
+These options and `on_failure="stop_row"` run on one GPU with the box whole: with `n_gpus > 1` or a chunked box they are
+refused.
+
 ### Graphs
 
 On a CUDA device each kind of step is captured once in a CUDA graph and replayed. A model whose per-cell
@@ -538,7 +581,7 @@ which runs without a CUDA graph and agrees with the engine at round-off (below);
 the engine there.
 
 A box that `"auto"` would chunk but whose options the chunked loop does not run (`rhs="model"`, `graph=True`,
-`cell_fn="compile"`, `bound_eig="batched"` or an `eig_method` other than `"auto"`, whatever `m_stab` is, or a
+`cell_fn="compile"`, the stabiliser's options, `keep_modes`, `on_failure="stop_row"`, `bound_eig="batched"` or an `eig_method` other than `"auto"`, whatever `m_stab` is, or a
 model whose drift the fused right-hand side is not) raises
 `torch.cuda.OutOfMemoryError` before anything runs, naming `cell_chunk`: change that option, or give
 `cell_chunk=None` to run the box whole anyway (it may then run out of memory).
@@ -564,9 +607,11 @@ fluctuations.
 
 | comparison | agreement | why |
 |---|---|---|
-| one box, `rhs="model"`, `state_proj="floor"`, against `rollout_imex`: with and without `v_ext` and `kbt_field`, every `noise_eval` and `m_stab`, refreshed or not, float32 and float64, CPU and CUDA (with the graph) | bit for bit | the same kernels in the same order |
-| the same with `state_proj="domain"` | round-off | the engine projects every cell (a graph cannot skip cells), `rollout_imex` only the cells outside the domain, and for two species the distances to its edges then round differently |
+| one box, `rhs="model"`, `state_proj="floor"`, against `rollout_imex`: with and without `v_ext` and `kbt_field`, every `noise_eval` and `m_stab`, the stabiliser's options and `keep_modes`, refreshed or not, float32 and float64, CPU and CUDA (with the graph), except the next line | bit for bit | the same kernels in the same order |
+| the same with `m_stab="bound"` refreshed by `bound_eig="batched"` (the default) on CUDA | round-off (in float32 often no bit, as `M_s` is rounded to it) | the eigenvalues come from another solver than `rollout_imex`'s; `bound_eig="exact"` keeps the bits |
+| one box, `rhs="model"`, `state_proj="domain"`, against `rollout_imex` | round-off | the engine projects every cell (a graph cannot skip cells), `rollout_imex` only the cells outside the domain, and for two species the distances to its edges then round differently |
 | `rhs="fused"`, with either `cell_fn`, against `rollout_imex` | round-off | the drift's sums run in another order (in the kernel, in registers per cell) |
+| the other rows of a batch in which one row stops (`on_failure="stop_row"`) against the batch in which it does not fail | bit for bit | no operation mixes rows |
 | a row of a batch against its one-box run | round-off | the networks' matrix products and the transforms see a larger batch |
 | CUDA graph against no graph; `refresh_every` against chained calls; the caller's TF32 flags on against off | bit for bit | the same operations |
 | the per-cell and per-mode kernels (`matrix_ops`, `mode_ops` `"kernel"`) against torch's products | round-off | the kernels add in another order (per cell or per mode, in registers) |

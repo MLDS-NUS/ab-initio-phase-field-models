@@ -17,7 +17,7 @@ import logging
 import math
 import numbers
 from contextlib import contextmanager, nullcontext
-from typing import Iterator, List, Optional
+from typing import Callable, Iterator, List, Optional
 
 import torch
 
@@ -61,7 +61,8 @@ STABILISER_HESSIANS = ("psd_local", "psd_total")
 
 
 class StabiliserRefused(ValueError):
-    """``M_s`` cannot be built from this state; what :func:`_bound_stabiliser` raises."""
+    """``M_s`` cannot be built from this state; what :func:`_bound_stabiliser` raises, and
+    :func:`stabilizer_mobility` for a matrix that is no mobility."""
 
 
 def _require_pair_kernel(model) -> None:
@@ -138,15 +139,15 @@ def stabilizer_mobility(hook, rho: torch.Tensor, T_t: torch.Tensor) -> torch.Ten
             f"matrix over the species, frozen for the whole rollout")
     M = M.detach().to(device=rho.device, dtype=rho.dtype)
     if not bool(torch.isfinite(M).all()):
-        raise ValueError(f"stabilizer_mobility returned a non-finite M_s: {M.tolist()}")
+        raise StabiliserRefused(f"stabilizer_mobility returned a non-finite M_s: {M.tolist()}")
     tol = _STABILIZER_RTOL * float(M.abs().max())
     if float((M - M.T).abs().max()) > tol:
-        raise ValueError(
+        raise StabiliserRefused(
             f"stabilizer_mobility returned a non-symmetric M_s: {M.tolist()}. A mobility "
             f"is symmetric (Onsager), and the frozen operator is built on that")
     lowest = float(torch.linalg.eigvalsh(M.double())[0])
     if lowest < -tol:
-        raise ValueError(
+        raise StabiliserRefused(
             f"stabilizer_mobility returned an M_s with eigenvalue {lowest!r} < 0: "
             f"{M.tolist()}. A negative mobility makes the implicit operator "
             f"anti-diffusive, which is what it exists to damp")
@@ -177,22 +178,34 @@ def _check_bound_margin(m_stab, bound_margin, hook) -> Optional[float]:
     return margin
 
 
-def _check_bound_present(bound_present, bound_block_factor, m_stab, n: int, B: int,
-                         device) -> Optional[torch.Tensor]:
-    """``bound_present`` as a mask ``(B, n)`` on ``device``, or ``None``; refused without ``m_stab="bound"``, in
-    another shape or dtype, or for a row with no present species. ``bound_block_factor`` needs a mask."""
+def _check_bool_mask(mask, name: str, true: str) -> None:
+    if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
+        got = mask.dtype if isinstance(mask, torch.Tensor) else type(mask).__name__
+        raise TypeError(f"{name} must be a bool tensor (True: {true}), got {got}")
+
+
+def _check_bound_blocks(bound_present, bound_block_factor, m_stab) -> None:
+    """The refusals of ``bound_present`` and ``bound_block_factor`` that do not need the state: a mask without
+    ``m_stab="bound"`` or of another dtype, a factor without a mask."""
     if not isinstance(bound_block_factor, bool):
         raise TypeError(f"bound_block_factor must be True or False, got {bound_block_factor!r}")
     if bound_present is None:
         if bound_block_factor:
             raise ValueError("bound_block_factor=True multiplies the ratios that bound_present sets per block of "
                              "species, and bound_present is None")
-        return None
+        return
     if not (isinstance(m_stab, str) and m_stab == BOUND):
         raise ValueError(f"bound_present is a setting of m_stab='bound' only, and m_stab is {m_stab!r}")
-    if not isinstance(bound_present, torch.Tensor) or bound_present.dtype != torch.bool:
-        got = bound_present.dtype if isinstance(bound_present, torch.Tensor) else type(bound_present).__name__
-        raise TypeError(f"bound_present must be a bool tensor (True: the species is present), got {got}")
+    _check_bool_mask(bound_present, "bound_present", "the species is present")
+
+
+def _check_bound_present(bound_present, bound_block_factor, m_stab, n: int, B: int,
+                         device) -> Optional[torch.Tensor]:
+    """``bound_present`` as a mask ``(B, n)`` on ``device``, or ``None``; refused as :func:`_check_bound_blocks` does,
+    in another shape, or for a row with no present species."""
+    _check_bound_blocks(bound_present, bound_block_factor, m_stab)
+    if bound_present is None:
+        return None
     if tuple(bound_present.shape) not in ((n,), (B, n)):
         raise ValueError(f"bound_present must be ({n},) or ({B}, {n}), got {tuple(bound_present.shape)}")
     present = bound_present.to(device).expand(B, n)
@@ -248,28 +261,39 @@ def generalised_ratios(M_bar: torch.Tensor, cells: torch.Tensor) -> torch.Tensor
     return _whitened_ratios(lam_floored, V, cells)
 
 
+def _present_whitening(base: torch.Tensor, present: torch.Tensor) -> torch.Tensor:
+    """The inverse root of the present species' block of each ``base`` ``(b, n, n)``, float64 with floored
+    eigenvalues, ``present`` ``(b, n)``. The absent species become a decoupled block, the unit of ``M_bar``, so that
+    rows with different species stay one batch."""
+    p = present.to(base.dtype)
+    block = p[:, :, None] * p[:, None, :]
+    unit = torch.diagonal(base, dim1=-2, dim2=-1).amax(-1)
+    lam, V = torch.linalg.eigh(base * block + torch.diag_embed((1.0 - p) * unit[:, None]))
+    lam = torch.maximum(lam, BOUND_RIDGE * lam[:, -1:])
+    return (V * lam.rsqrt()[:, None]) @ V.transpose(-1, -2)
+
+
 def _block_ratios(base: torch.Tensor, W: torch.Tensor, cells: torch.Tensor, r_all: torch.Tensor,
-                  present: torch.Tensor, with_factor: bool) -> tuple:
+                  present: torch.Tensor, with_factor: bool, W_p: Optional[torch.Tensor] = None,
+                  ratios: Optional[Callable] = None) -> tuple:
     """``(r_p, B, factor)`` of a stabiliser with a ratio of its own for the present species, for ``b`` fields:
     ``base`` ``(b, n, n)`` the (floored) ``M_bar``, ``W`` its ``base^-1/2``, ``cells`` ``(b, N, n, n)``, all float64,
     ``r_all`` ``(b,)`` the ratio of all species and ``present`` ``(b, n)``. ``r_p`` ``(b,)``: that ratio of the present
     block alone, ``1 <= r_p <= r_all``. ``B = S^1/2 base S^1/2``, ``S`` diagonal, ``r_p`` for a present species and
     ``r_all`` for an absent one. ``factor`` ``(b,)``: the cells' largest generalised eigenvalue against ``B``, at least
-    1 (``None`` without ``with_factor``)."""
+    1 (``None`` without ``with_factor``). ``W_p``: :func:`_present_whitening` of ``base``, where it is known already.
+    ``ratios``: a function to use in place of :func:`_congruent_ratios`."""
+    ratios = _congruent_ratios if ratios is None else ratios
+    if W_p is None:
+        W_p = _present_whitening(base, present)
     p = present.to(base.dtype)
-    block = p[:, :, None] * p[:, None, :]
-    # The absent species become a decoupled block, the unit of M_bar in base and zero in the cells: it adds the
-    # eigenvalue 0 to every ratio, and rows with different species stay one batch.
-    unit = torch.diagonal(base, dim1=-2, dim2=-1).amax(-1)
-    lam, V = torch.linalg.eigh(base * block + torch.diag_embed((1.0 - p) * unit[:, None]))
-    lam = torch.maximum(lam, BOUND_RIDGE * lam[:, -1:])
-    W_p = (V * lam.rsqrt()[:, None]) @ V.transpose(-1, -2)
-    r_p = torch.minimum(_congruent_ratios(W_p, cells * block[:, None]).amax(-1).clamp(min=1.0), r_all)
+    block = p[:, :, None] * p[:, None, :]                   # zero in the cells: adds the eigenvalue 0 to every ratio
+    r_p = torch.minimum(ratios(W_p, cells * block[:, None]).amax(-1).clamp(min=1.0), r_all)
     root = torch.where(present, r_p[:, None], r_all[:, None]).sqrt()
     scale = root[:, :, None] * root[:, None, :]
     factor = None
     if with_factor:                         # against B: M_bar^-1/2 (S^-1/2 M S^-1/2) M_bar^-1/2 has its eigenvalues
-        factor = _congruent_ratios(W, cells / scale[:, None]).amax(-1).clamp(min=1.0)
+        factor = ratios(W, cells / scale[:, None]).amax(-1).clamp(min=1.0)
     return r_p, scale * base, factor
 
 
@@ -387,9 +411,7 @@ def _check_keep_modes(keep_modes, rho_hat0: torch.Tensor, model) -> Optional[tor
     where the half spectrum holds both (``k_last = 0``, and the Nyquist plane of an even last axis)."""
     if keep_modes is None:
         return None
-    if not isinstance(keep_modes, torch.Tensor) or keep_modes.dtype != torch.bool:
-        got = keep_modes.dtype if isinstance(keep_modes, torch.Tensor) else type(keep_modes).__name__
-        raise TypeError(f"keep_modes must be a bool tensor (True: the mode is kept), got {got}")
+    _check_bool_mask(keep_modes, "keep_modes", "the mode is kept")
     half = tuple(rho_hat0.shape[2:])
     if tuple(keep_modes.shape) != half:
         raise ValueError(f"keep_modes must have the half spectrum's shape {half}, got {tuple(keep_modes.shape)}")
@@ -779,10 +801,12 @@ def rollout_imex(model, rho_hat0: torch.Tensor, box: torch.Tensor, T: float,
 
 
 def _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
-                     bound_margin, stabiliser_log, step: int, bound_blocks: Optional[tuple] = None) -> torch.Tensor:
+                     bound_margin, stabiliser_log, step: int, bound_blocks: Optional[tuple] = None,
+                     ratios: Optional[dict] = None) -> torch.Tensor:
     """``M_s`` from the state ``rho_hat`` after ``step`` steps: the hook, ``"mean"``, ``"max"`` or ``"bound"``;
     one record appended to ``stabiliser_log`` (a list) when one is given. ``bound_blocks``: ``"bound"``'s mask of
-    present species and its ``bound_block_factor``."""
+    present species and its ``bound_block_factor``. ``ratios``, a dict, receives ``"bound"``'s ``r_used``, and with a
+    mask ``r_present`` and ``r_block``."""
     N = math.prod(ops.grid)
     record = None
     if hook is not None:
@@ -800,6 +824,8 @@ def _frozen_mobility(model, rho_hat, ops, T_t, rho_bar, n, ndim, m_stab, hook,
                                              bound_margin, *(bound_blocks or (None, False)),
                                              log=stabiliser_log is not None)
         source = "bound"
+        if ratios is not None:
+            ratios.update({key: info[key] for key in ("r_used", "r_present", "r_block") if key in info})
         if info["floored"] or info["r_used"] > _BOUND_WARN_R:
             _LOG.warning(
                 "m_stab='bound' after step %d: M(rho_bar) has condition number %r%s and r = %r; M_s is "

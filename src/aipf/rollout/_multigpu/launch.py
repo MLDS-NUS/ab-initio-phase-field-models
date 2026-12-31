@@ -98,6 +98,10 @@ def slab_options(knobs: dict, model=None):
             raise NotImplementedError(
                 f"a box split over GPUs (or cell_chunk) runs SpeedUpSPDE's fused right-hand side, which is not "
                 f"{type(model).__name__}'s drift ({why}); run it on one GPU unchunked, or split a batch of boxes")
+    from ..speedup import one_gpu_options_given
+    given = one_gpu_options_given(knobs)
+    if given:
+        raise NotImplementedError(f"{', '.join(given)}: not for a box split over GPUs (or chunked)")
     if knobs["rhs"] == "model":
         raise NotImplementedError(
             "rhs='model' calls the model's forward on the whole grid; a box split over GPUs (or cell_chunk) runs "
